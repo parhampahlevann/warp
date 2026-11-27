@@ -4,9 +4,10 @@
 #
 #    sudo ./aestun.sh                 # management menu (default)
 #    sudo ./aestun.sh install         # interactive installer (run on each server)
+#    sudo ./aestun.sh upgrade         # upgrade binary, config tuning & units
 #    ./aestun.sh build [amd64|arm64]  # cross-compile a static binary (dev machine)
 #    ./aestun.sh zap-rule {add|del|rearm}   # NFQUEUE helper, invoked by systemd
-#    ./aestun.sh fwd-rule {add|del}         # DNAT/forwarding helper, invoked by systemd
+#    ./aestun.sh fwd-rule {pre|add|del}     # DNAT/SNAT/MSS helper, invoked by systemd
 # =============================================================================
 set -uo pipefail
 
@@ -31,6 +32,7 @@ FWD_SERVICE="/etc/systemd/system/aestun-fwd.service"
 WATCHDOG_SERVICE="/etc/systemd/system/aestun-watchdog.service"
 WATCHDOG_TIMER="/etc/systemd/system/aestun-watchdog.timer"
 WATCHDOG_STATE="/run/aestun/watchdog.last"
+WATCHDOG_FAILS="/run/aestun/watchdog.fails"
 CLOCK_SYNC_STATE="/run/aestun/clocksync.last"
 CLOCK_SYNC_INTERVAL=600
 CORE_REPO_ZIP="https://github.com/3aeidkhalili/AES-256-GCM-anti-DPI/archive/refs/heads/main.zip"
@@ -131,9 +133,9 @@ ask_choice() {
   return 0
 }
 
-is_port() { [[ "$1" =~ ^[0-9]+$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 )); }
-is_uint() { [[ "$1" =~ ^[0-9]+$ ]]; }
-looks_like_bare_port() { [[ "$1" =~ ^[0-9]+$ ]]; }
+is_port() { [[ "${1:-}" =~ ^[0-9]+$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 )); }
+is_uint() { [[ "${1:-}" =~ ^[0-9]+$ ]]; }
+looks_like_bare_port() { [[ "${1:-}" =~ ^[0-9]+$ ]]; }
 
 # --------------------------------------------------------- IPv4 / IPv6 helpers
 strip_brackets() {
@@ -144,7 +146,11 @@ strip_brackets() {
 }
 
 is_ipv4() {
-  [[ "${1:-}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]
+  local ip="${1:-}" IFS=.
+  [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+  local -a o
+  read -ra o <<< "$ip"
+  (( 10#${o[0]} <= 255 && 10#${o[1]} <= 255 && 10#${o[2]} <= 255 && 10#${o[3]} <= 255 ))
 }
 
 is_ipv6() {
@@ -231,7 +237,7 @@ ask_int() {
   fi
 }
 
-# ------------------------------------------------------------------- architecture
+# ------------------------------------------------------------------- architecture & RAM helpers
 arch_tag() {
   case "$(uname -m)" in
     x86_64|amd64)  echo amd64 ;;
@@ -240,12 +246,30 @@ arch_tag() {
   esac
 }
 
-zapret_platform() {
-  case "$(uname -m)" in
-    x86_64|amd64)  echo linux-x86_64 ;;
-    aarch64|arm64) echo linux-arm64 ;;
-    *)             echo "" ;;
-  esac
+ram_mb() {
+  awk '/^MemTotal:/ {printf "%d", $2/1024; exit}' /proc/meminfo 2>/dev/null || echo 1024
+}
+
+recommended_sock_buf() {
+  local r; r="$(ram_mb)"
+  if (( r >= 4096 )); then
+    echo 33554432   # 32 MB per socket
+  elif (( r >= 2048 )); then
+    echo 25165824   # 24 MB per socket
+  else
+    echo 16777216   # 16 MB per socket
+  fi
+}
+
+recommended_sysctl_buf() {
+  local r; r="$(ram_mb)"
+  if (( r >= 4096 )); then
+    echo 67108864   # 64 MB kernel ceiling
+  elif (( r >= 2048 )); then
+    echo 33554432   # 32 MB kernel ceiling
+  else
+    echo 16777216   # 16 MB kernel ceiling
+  fi
 }
 
 # ----------------------------------------------------------------- read JSON safely
@@ -297,6 +321,7 @@ ensure_deps() {
   local miss=()
   command -v ip >/dev/null 2>&1 || miss+=(iproute2)
   command -v ss >/dev/null 2>&1 || miss+=(iproute2)
+  command -v tc >/dev/null 2>&1 || miss+=(iproute2)
   command -v ping >/dev/null 2>&1 || miss+=(iputils-ping)
   command -v iptables >/dev/null 2>&1 || miss+=(iptables)
   command -v python3 >/dev/null 2>&1 || miss+=(python3)
@@ -315,8 +340,9 @@ sync_clock_http() {
   timedatectl set-ntp true >/dev/null 2>&1 || true
   command -v curl >/dev/null 2>&1 || return 0
   local hdr_date="" url
-  for url in "http://connectivitycheck.gstatic.com/generate_204" "https://www.google.com" "https://1.1.1.1"; do
-    hdr_date="$(curl -fsSI --max-time 2 "$url" 2>/dev/null | awk 'BEGIN{IGNORECASE=1} /^Date:/ {sub(/^Date:[[:space:]]*/, ""); sub(/\r$/, ""); print; exit}')"
+  for url in "http://1.1.1.1" "https://cloudflare.com" "http://connectivitycheck.gstatic.com/generate_204"; do
+    hdr_date="$(curl -fsSI --connect-timeout 1 --max-time 2 "$url" 2>/dev/null \
+      | awk 'BEGIN{IGNORECASE=1} /^Date:/ {sub(/^Date:[[:space:]]*/, ""); sub(/\r$/, ""); print; exit}')"
     [[ -n "$hdr_date" ]] && break
   done
   if [[ -n "$hdr_date" ]]; then
@@ -441,13 +467,19 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-ExecStartPre=-${MGR_DST} fwd-rule add
+Nice=-10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=0
+ExecStartPre=-${MGR_DST} fwd-rule pre
 ExecStart=${BIN_DST} -config ${CONF}
 ExecStartPost=-${MGR_DST} fwd-rule add
 ExecStopPost=-${MGR_DST} fwd-rule del
 Restart=always
 RestartSec=2
 LimitNOFILE=1048576
+LimitNPROC=infinity
+TasksMax=infinity
+MemoryMax=infinity
 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW CAP_SYS_ADMIN
 RuntimeDirectory=aestun
 LogsDirectory=aestun
@@ -462,6 +494,7 @@ write_config() {
   mkdir -p "$CONF_DIR"
   local clean_local="${CFG_LOCAL_IP%/*}"
   local clean_peer="${CFG_PEER_IP%/*}"
+  local def_buf; def_buf="$(recommended_sock_buf)"
   cat > "$CONF" <<EOF
 {
   "role": "${CFG_ROLE}",
@@ -475,23 +508,23 @@ write_config() {
   "tun_name": "${CFG_TUN:-tun0}",
   "local_ip": "${clean_local}",
   "peer_ip": "${clean_peer}",
-  "mtu": ${CFG_MTU:-1280},
-  "txqueuelen": ${CFG_TXQ:-1000},
-  "rcvbuf": ${CFG_BUF:-8388608},
-  "sndbuf": ${CFG_BUF:-8388608},
-  "pad_max": ${CFG_PAD:-64},
+  "mtu": ${CFG_MTU:-1360},
+  "txqueuelen": ${CFG_TXQ:-10000},
+  "rcvbuf": ${CFG_BUF:-$def_buf},
+  "sndbuf": ${CFG_BUF:-$def_buf},
+  "pad_max": ${CFG_PAD:-0},
   "rekey_interval": ${CFG_REKEY:-3600},
-  "keepalive": ${CFG_KA:-25},
+  "keepalive": ${CFG_KA:-10},
   "manage_ip": true,
   "stats_path": "${STATS}",
   "dpi_log": {
-    "enabled": ${CFG_DPI:-true},
+    "enabled": ${CFG_DPI:-false},
     "path": "${DPI_LOG}",
-    "probe": ${CFG_DPI_PROBE:-true}
+    "probe": ${CFG_DPI_PROBE:-false}
   },
-  "desync": { "enabled": ${CFG_DESYNC:-true}, "repeats": ${CFG_DESYNC_REP:-4}, "autottl": true, "delta": -1, "badsum": ${CFG_DESYNC_BADSUM:-false} },
-  "junk":   { "enabled": ${CFG_JUNK:-true}, "count": ${CFG_JUNK_COUNT:-8}, "min_ms": 5, "max_ms": 50 },
-  "hop":    { "enabled": ${CFG_HOP:-true}, "ports": [${CFG_HOP_PORTS:-443, 8443, 2053, 2083, 2087, 2096}], "interval": ${CFG_HOP_INT:-30} },
+  "desync": { "enabled": ${CFG_DESYNC:-false}, "repeats": ${CFG_DESYNC_REP:-4}, "autottl": true, "delta": -1, "badsum": ${CFG_DESYNC_BADSUM:-false} },
+  "junk":   { "enabled": ${CFG_JUNK:-false}, "count": ${CFG_JUNK_COUNT:-4}, "min_ms": 5, "max_ms": 25 },
+  "hop":    { "enabled": ${CFG_HOP:-false}, "ports": [${CFG_HOP_PORTS:-443, 8443, 2053, 2083, 2087, 2096}], "interval": ${CFG_HOP_INT:-180} },
   "split":  { "enabled": ${CFG_SPLIT:-false}, "frag_pos": 24 },
   "forwards": ${CFG_FWD_JSON:-[]}
 }
@@ -534,46 +567,107 @@ port_is_bound() {
 fw_rule_present() {
   local port="$1" proto="${2:-udp}"
   command -v iptables >/dev/null 2>&1 || return 1
-  iptables -C INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null
+  iptables -C INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null \
+    || iptables -S INPUT 2>/dev/null | grep -qE -- "-p ${proto}.*--dport ${port}.*-j ACCEPT"
 }
 
 # =============================================================================
-#  Network optimization (Ubuntu sysctl tuning for IPv4 + IPv6 tunnel)
+#  Network optimization & unlimited bandwidth tuning (IPv4 + IPv6)
 # =============================================================================
-apply_network_opt() {
-  local cc="${1:-bbr}" buf="${2:-16777216}" fwd="${3:-1}"
+remove_bandwidth_limits() {
+  local tun="${1:-tun0}" def_dev=""
+  command -v tc >/dev/null 2>&1 || return 0
+  modprobe sch_fq 2>/dev/null || true
 
+  # Remove any traffic-shaping/rate-limiting qdisc on tun0 and attach uncapped fq
+  if ip link show "$tun" >/dev/null 2>&1; then
+    tc qdisc del dev "$tun" root 2>/dev/null || true
+    tc qdisc replace dev "$tun" root fq 2>/dev/null || true
+  fi
+
+  # Also ensure primary uplink NIC is not throttled by an old tbf/htb limiter
+  def_dev="$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')"
+  if [[ -n "$def_dev" ]] && tc qdisc show dev "$def_dev" 2>/dev/null | grep -qE 'qdisc (tbf|htb|cbq|netem)'; then
+    tc qdisc replace dev "$def_dev" root fq 2>/dev/null || true
+  fi
+}
+
+apply_network_opt() {
+  local cc="${1:-bbr}" buf="${2:-$(recommended_sysctl_buf)}" fwd="${3:-1}"
+  local tun="tun0"
+  [[ -f "$CONF" ]] && tun="$(json_get "$CONF" tun_name)"
+  tun="${tun:-tun0}"
+
+  # Clean legacy fragmented sysctl files so 99-aestun.conf is the single source of truth
+  rm -f /etc/sysctl.d/98-aestun-bufmin.conf /etc/sysctl.d/97-aestun-rpfilter.conf
+
+  modprobe sch_fq 2>/dev/null || true
   if [[ "$cc" == "bbr" ]]; then
     modprobe tcp_bbr 2>/dev/null || true
     echo tcp_bbr > "$BBR_MODCONF"
   fi
 
+  if ! sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw "$cc"; then
+    cc="cubic"
+  fi
+
+  # Compute safe, high-throughput UDP memory & conntrack ceilings based on RAM
+  local r_mb mem_pages udp_max udp_pres udp_min ct_max
+  r_mb="$(ram_mb)"
+  mem_pages=$(( r_mb * 256 ))
+  udp_max=$(( mem_pages / 4 ))
+  (( udp_max < 65536 )) && udp_max=65536
+  (( udp_max > 1048576 )) && udp_max=1048576
+  udp_pres=$(( udp_max * 3 / 4 ))
+  udp_min=$(( udp_max / 4 ))
+
+  if (( r_mb >= 2048 )); then
+    ct_max=524288
+  else
+    ct_max=262144
+  fi
+
   cat > "$SYSCTL_FILE" <<EOF
-# Managed by aestun installer — network optimization for IPv4 & IPv6 tunnel.
+# Managed by aestun — high-throughput, uncapped bandwidth & low-latency tunnel tuning
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = ${cc}
 
+# High-BDP uncapped socket buffers
 net.core.rmem_max = ${buf}
 net.core.wmem_max = ${buf}
-net.core.rmem_default = 1048576
-net.core.wmem_default = 1048576
-net.core.optmem_max = 65536
-net.core.netdev_max_backlog = 250000
-net.core.somaxconn = 4096
+net.core.rmem_default = 2097152
+net.core.wmem_default = 2097152
+net.core.optmem_max = 131072
+net.core.netdev_max_backlog = 500000
+net.core.netdev_budget = 600
+net.core.netdev_budget_usecs = 8000
+net.core.somaxconn = 65535
 
+# TCP performance (1MB initial window, BBR-friendly pacing, no stale throttling cache)
 net.ipv4.tcp_rmem = 4096 1048576 ${buf}
-net.ipv4.tcp_wmem = 4096 65536 ${buf}
+net.ipv4.tcp_wmem = 4096 1048576 ${buf}
+net.ipv4.tcp_window_scaling = 1
+net.ipv4.tcp_sack = 1
+net.ipv4.tcp_timestamps = 1
 net.ipv4.tcp_mtu_probing = 1
 net.ipv4.tcp_fastopen = 3
 net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_no_metrics_save = 1
+net.ipv4.tcp_notsent_lowat = 16384
 net.ipv4.tcp_fin_timeout = 15
-net.ipv4.tcp_keepalive_time = 300
-net.ipv4.tcp_max_syn_backlog = 8192
+net.ipv4.tcp_keepalive_time = 120
+net.ipv4.tcp_keepalive_intvl = 15
+net.ipv4.tcp_keepalive_probes = 5
+net.ipv4.tcp_max_syn_backlog = 16384
 net.ipv4.tcp_syncookies = 1
+net.ipv4.tcp_tw_reuse = 1
 
-net.ipv4.udp_rmem_min = 16384
-net.ipv4.udp_wmem_min = 16384
+# Uncapped UDP carrier memory (prevents silent UDP drops under heavy load)
+net.ipv4.udp_mem = ${udp_min} ${udp_pres} ${udp_max}
+net.ipv4.udp_rmem_min = 65536
+net.ipv4.udp_wmem_min = 65536
 
+# Dual-stack IP forwarding & loose reverse-path filtering
 net.ipv4.ip_forward = ${fwd}
 net.ipv6.conf.all.forwarding = ${fwd}
 net.ipv6.conf.default.forwarding = ${fwd}
@@ -582,118 +676,110 @@ net.ipv6.conf.default.disable_ipv6 = 0
 net.ipv6.bindv6only = 0
 net.ipv4.conf.all.rp_filter = 0
 net.ipv4.conf.default.rp_filter = 0
+net.ipv4.conf.${tun}.rp_filter = 0
 net.ipv4.icmp_echo_ignore_all = 0
 
-net.netfilter.nf_conntrack_max = 262144
+# Conntrack high-capacity & fast UDP/TCP stability
+net.netfilter.nf_conntrack_max = ${ct_max}
 net.netfilter.nf_conntrack_checksum = 0
 net.netfilter.nf_conntrack_tcp_be_liberal = 1
+net.netfilter.nf_conntrack_udp_timeout = 60
+net.netfilter.nf_conntrack_udp_timeout_stream = 180
 EOF
 
-  sysctl --system >/dev/null 2>&1 || true
-  sysctl -w net.ipv4.ip_forward="${fwd}" >/dev/null 2>&1 || true
-  sysctl -w net.ipv6.conf.all.forwarding="${fwd}" >/dev/null 2>&1 || true
-  sysctl -w net.ipv6.bindv6only=0 >/dev/null 2>&1 || true
-  sysctl -w net.ipv4.icmp_echo_ignore_all=0 >/dev/null 2>&1 || true
-  sysctl -w net.netfilter.nf_conntrack_checksum=0 >/dev/null 2>&1 || true
-  sysctl -w net.netfilter.nf_conntrack_tcp_be_liberal=1 >/dev/null 2>&1 || true
-  local active; active="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)"
+  sysctl -p "$SYSCTL_FILE" >/dev/null 2>&1 || sysctl --system >/dev/null 2>&1 || true
+
+  local f
+  for f in /proc/sys/net/ipv4/conf/*/rp_filter; do
+    [[ -w "$f" ]] && echo 0 > "$f" 2>/dev/null || true
+  done
+
+  remove_bandwidth_limits "$tun"
+
+  local active; active="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo '-')"
   if [[ "$active" == "$cc" ]]; then
-    msg "Network optimization applied (congestion=${active}, buf=$(human "$buf"), ip_forward=${fwd})."
+    msg "Network optimization applied (cc=${active}, qdisc=fq, buf=$(human "$buf"), ct_max=${ct_max}, ip_forward=${fwd})."
   else
-    warn "Optimization applied, but congestion control is '${active}' (requested '${cc}')."
+    warn "Optimization applied, congestion control is '${active}' (requested '${cc}')."
   fi
 }
 
 remove_network_opt() {
-  rm -f "$SYSCTL_FILE" "$BBR_MODCONF"
+  rm -f "$SYSCTL_FILE" "$BBR_MODCONF" /etc/sysctl.d/98-aestun-bufmin.conf /etc/sysctl.d/97-aestun-rpfilter.conf
   sysctl --system >/dev/null 2>&1 || true
   sysctl -w net.ipv4.tcp_congestion_control=cubic >/dev/null 2>&1 || true
   sysctl -w net.core.default_qdisc=pfifo_fast >/dev/null 2>&1 || true
   msg "Network optimization removed and runtime values reset to defaults (cubic/pfifo_fast)."
 }
 
-ensure_sock_buf_ceiling() {
-  local want="${1:-16777216}" cur
-  cur="$(sysctl -n net.core.rmem_max 2>/dev/null || echo 0)"
-  (( cur < want )) && { sysctl -w net.core.rmem_max="$want" >/dev/null 2>&1 || true; }
-  cur="$(sysctl -n net.core.wmem_max 2>/dev/null || echo 0)"
-  (( cur < want )) && { sysctl -w net.core.wmem_max="$want" >/dev/null 2>&1 || true; }
-  mkdir -p /etc/sysctl.d
-  cat > /etc/sysctl.d/98-aestun-bufmin.conf <<EOF
-net.core.rmem_max = ${want}
-net.core.wmem_max = ${want}
-net.ipv4.ip_forward = 1
-net.ipv6.conf.all.forwarding = 1
-net.ipv6.bindv6only = 0
-EOF
-  sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
-  sysctl -w net.ipv6.conf.all.forwarding=1 >/dev/null 2>&1 || true
-  sysctl -w net.ipv6.bindv6only=0 >/dev/null 2>&1 || true
-}
-
-ensure_loose_rp_filter() {
-  local tun="${1:-tun0}" f
-  sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null 2>&1 || true
-  sysctl -w net.ipv4.conf.default.rp_filter=0 >/dev/null 2>&1 || true
-  sysctl -w net.ipv4.icmp_echo_ignore_all=0 >/dev/null 2>&1 || true
-  sysctl -w net.netfilter.nf_conntrack_checksum=0 >/dev/null 2>&1 || true
-  sysctl -w net.netfilter.nf_conntrack_tcp_be_liberal=1 >/dev/null 2>&1 || true
-  for f in /proc/sys/net/ipv4/conf/*/rp_filter; do
-    [[ -w "$f" ]] && echo 0 > "$f" 2>/dev/null || true
-  done
-  mkdir -p /etc/sysctl.d
-  cat > /etc/sysctl.d/97-aestun-rpfilter.conf <<EOF
-net.ipv4.conf.all.rp_filter = 0
-net.ipv4.conf.default.rp_filter = 0
-net.ipv4.conf.${tun}.rp_filter = 0
-net.netfilter.nf_conntrack_checksum = 0
-net.netfilter.nf_conntrack_tcp_be_liberal = 1
-EOF
-}
-
-# Explicitly ensure tun0 interface, IPv4 (10.8.0.1 <-> 10.8.0.2), IPv6 (fd00:aest:1::1 <-> fd00:aest:1::2), and kernel routes are UP
+# Idempotently ensure tun0 interface, IPv4/IPv6 addresses, routes, MTU, txqueuelen, and uncapped qdisc
 ensure_tun_network() {
+  local wait_flag="${1:-wait}"
   [[ -f "$CONF" ]] || return 0
-  local tun role local_ip peer_ip lip_ip pip_ip mtu txq i local_ip6 peer_ip6
+  local tun role local_ip peer_ip lip_ip pip_ip mtu txq i lip_ip6 pip_ip6 cur_mtu cur_txq
   tun="$(json_get "$CONF" tun_name)"; tun="${tun:-tun0}"
   role="$(json_get "$CONF" role)"
   local_ip="$(json_get "$CONF" local_ip)"
   peer_ip="$(json_get "$CONF" peer_ip)"
   lip_ip="${local_ip%/*}"
   pip_ip="${peer_ip%/*}"
-  mtu="$(json_get "$CONF" mtu)"; mtu="${mtu:-1280}"
-  txq="$(json_get "$CONF" txqueuelen)"; txq="${txq:-1000}"
+  mtu="$(json_get "$CONF" mtu)"; mtu="${mtu:-1360}"
+  txq="$(json_get "$CONF" txqueuelen)"; txq="${txq:-10000}"
 
   if [[ "$role" == "b" ]]; then
     [[ -z "$lip_ip" ]] && lip_ip="10.8.0.2"
     [[ -z "$pip_ip" ]] && pip_ip="10.8.0.1"
-    local_ip6="fd00:aest:1::2/64"
-    peer_ip6="fd00:aest:1::1"
+    lip_ip6="fd00:aest:1::2"
+    pip_ip6="fd00:aest:1::1"
   else
     [[ -z "$lip_ip" ]] && lip_ip="10.8.0.1"
     [[ -z "$pip_ip" ]] && pip_ip="10.8.0.2"
-    local_ip6="fd00:aest:1::1/64"
-    peer_ip6="fd00:aest:1::2"
+    lip_ip6="fd00:aest:1::1"
+    pip_ip6="fd00:aest:1::2"
   fi
 
-  for i in {1..15}; do
-    ip link show "$tun" >/dev/null 2>&1 && break
-    sleep 0.2
-  done
+  if [[ "$wait_flag" == "wait" ]]; then
+    for i in {1..25}; do
+      ip link show "$tun" >/dev/null 2>&1 && break
+      sleep 0.2
+    done
+  fi
 
-  if ip link show "$tun" >/dev/null 2>&1; then
-    sysctl -w "net.ipv6.conf.${tun}.disable_ipv6=0" >/dev/null 2>&1 || true
+  ip link show "$tun" >/dev/null 2>&1 || return 0
+
+  sysctl -w "net.ipv6.conf.${tun}.disable_ipv6=0" >/dev/null 2>&1 || true
+  [[ -w "/proc/sys/net/ipv4/conf/${tun}/rp_filter" ]] && echo 0 > "/proc/sys/net/ipv4/conf/${tun}/rp_filter" 2>/dev/null || true
+
+  cur_mtu="$(cat "/sys/class/net/${tun}/mtu" 2>/dev/null || echo 0)"
+  cur_txq="$(cat "/sys/class/net/${tun}/tx_queue_len" 2>/dev/null || echo 0)"
+  if [[ "$cur_mtu" != "$mtu" || "$cur_txq" != "$txq" ]] || ! ip link show "$tun" 2>/dev/null | grep -qE 'state (UP|UNKNOWN)'; then
     ip link set dev "$tun" up mtu "$mtu" txqueuelen "$txq" 2>/dev/null || true
-    if [[ -n "$lip_ip" && -n "$pip_ip" ]]; then
-      ip -4 addr add "${lip_ip}" peer "${pip_ip}" dev "$tun" 2>/dev/null || true
-      ip -4 addr add "${lip_ip}/24" dev "$tun" 2>/dev/null || true
+  fi
+
+  if [[ -n "$lip_ip" && -n "$pip_ip" ]]; then
+    if ! ip -4 addr show dev "$tun" 2>/dev/null | grep -Fq "inet ${lip_ip}"; then
+      ip -4 addr replace "${lip_ip}/24" dev "$tun" 2>/dev/null || true
+    fi
+    if ! ip -4 route show "${pip_ip}/32" dev "$tun" 2>/dev/null | grep -q .; then
       ip -4 route replace "${pip_ip}/32" dev "$tun" scope link src "${lip_ip}" 2>/dev/null || true
+    fi
+    if ! ip -4 route show 10.8.0.0/24 dev "$tun" 2>/dev/null | grep -q .; then
       ip -4 route replace 10.8.0.0/24 dev "$tun" scope link src "${lip_ip}" 2>/dev/null || true
     fi
-    ip -6 addr add "$local_ip6" dev "$tun" 2>/dev/null || true
-    ip -6 route replace "${peer_ip6}/128" dev "$tun" 2>/dev/null || true
-    ip -6 route replace fd00:aest:1::/64 dev "$tun" 2>/dev/null || true
-    [[ -w "/proc/sys/net/ipv4/conf/${tun}/rp_filter" ]] && echo 0 > "/proc/sys/net/ipv4/conf/${tun}/rp_filter" 2>/dev/null || true
+  fi
+
+  if ! ip -6 addr show dev "$tun" 2>/dev/null | grep -Fq "inet6 ${lip_ip6}/"; then
+    ip -6 addr replace "${lip_ip6}/64" dev "$tun" 2>/dev/null || true
+  fi
+  if ! ip -6 route show "${pip_ip6}/128" dev "$tun" 2>/dev/null | grep -q .; then
+    ip -6 route replace "${pip_ip6}/128" dev "$tun" 2>/dev/null || true
+  fi
+
+  # Ensure uncapped fq qdisc on tun0
+  if command -v tc >/dev/null 2>&1; then
+    if ! tc qdisc show dev "$tun" 2>/dev/null | grep -q 'qdisc fq '; then
+      tc qdisc replace dev "$tun" root fq 2>/dev/null || true
+    fi
   fi
 }
 
@@ -704,11 +790,16 @@ show_network_opt() {
     net.core.default_qdisc
     net.core.rmem_max
     net.core.wmem_max
+    net.ipv4.tcp_rmem
+    net.ipv4.tcp_wmem
+    net.ipv4.udp_mem
     net.ipv4.tcp_mtu_probing
     net.ipv4.tcp_fastopen
+    net.ipv4.tcp_no_metrics_save
     net.ipv4.ip_forward
     net.ipv6.conf.all.forwarding
     net.ipv4.conf.all.rp_filter
+    net.netfilter.nf_conntrack_max
   )
   local k v
   for k in "${keys[@]}"; do
@@ -744,40 +835,72 @@ except Exception:
 PY
 }
 
-fwd_flush_all() {
-  local ipt table chain rest
+ipt_flush_comment() {
+  local tag="$1" ipt table chain rest
+  local -a rule_args
   for ipt in iptables ip6tables; do
     command -v "$ipt" >/dev/null 2>&1 || continue
     for table in nat filter mangle; do
       for chain in PREROUTING POSTROUTING INPUT OUTPUT FORWARD; do
         while IFS= read -r rest; do
           [[ -n "$rest" ]] || continue
-          # shellcheck disable=SC2086
-          "$ipt" -t "$table" -D "$chain" $rest 2>/dev/null || true
+          rest="${rest//\"/}"
+          rule_args=()
+          read -ra rule_args <<< "$rest"
+          "$ipt" -t "$table" -D "$chain" "${rule_args[@]}" 2>/dev/null || true
         done < <("$ipt" -t "$table" -S "$chain" 2>/dev/null \
                    | sed -n "s/^-A ${chain} //p" \
-                   | grep -F -- '--comment aestun-fwd')
+                   | grep -E -- "--comment \"?${tag}\"?" || true)
       done
     done
   done
 }
 
+fwd_flush_all() {
+  ipt_flush_comment "aestun-fwd"
+}
+
+# Lightweight ExecStartPre helper: opens carrier port without waiting on tun0 or wiping conntrack
+fwd_pre() {
+  [[ -f "$CONF" ]] || return 0
+  local listen lport
+  listen="$(json_get "$CONF" listen)"; lport="${listen##*:}"
+  sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
+  sysctl -w net.ipv6.conf.all.forwarding=1 >/dev/null 2>&1 || true
+  sysctl -w net.ipv6.bindv6only=0 >/dev/null 2>&1 || true
+  if is_port "$lport"; then
+    open_firewall "$lport" udp
+    open_firewall "$lport" tcp
+  fi
+}
+
 fwd_apply() {
+  local flush_ct="${1:-no}"
   [[ -f "$CONF" ]] || return 0
   command -v iptables >/dev/null 2>&1 || ensure_deps
 
-  local role peer_ip pip_ip peer_ip6 tun listen lport transport peer peer_host peer_v4="" peer_v6=""
+  local role local_ip peer_ip lip_ip pip_ip lip_ip6 pip_ip6 tun listen lport transport peer peer_host peer_v4="" peer_v6="" mtu mss4 mss6
   role="$(json_get "$CONF" role)"
+  local_ip="$(json_get "$CONF" local_ip)"
   peer_ip="$(json_get "$CONF" peer_ip)"
+  lip_ip="${local_ip%/*}"
   pip_ip="${peer_ip%/*}"
   if [[ "$role" == "b" ]]; then
+    [[ -z "$lip_ip" ]] && lip_ip="10.8.0.2"
     [[ -z "$pip_ip" ]] && pip_ip="10.8.0.1"
-    peer_ip6="fd00:aest:1::1"
+    lip_ip6="fd00:aest:1::2"
+    pip_ip6="fd00:aest:1::1"
   else
+    [[ -z "$lip_ip" ]] && lip_ip="10.8.0.1"
     [[ -z "$pip_ip" ]] && pip_ip="10.8.0.2"
-    peer_ip6="fd00:aest:1::2"
+    lip_ip6="fd00:aest:1::1"
+    pip_ip6="fd00:aest:1::2"
   fi
   tun="$(json_get "$CONF" tun_name)"; tun="${tun:-tun0}"
+  mtu="$(json_get "$CONF" mtu)"; mtu="${mtu:-1360}"
+  mss4=$(( mtu - 40 )); (( mss4 < 1200 )) && mss4=1200
+  mss6=$(( mtu - 60 )); (( mss6 < 1180 )) && mss6=1180
+
   listen="$(json_get "$CONF" listen)"; lport="${listen##*:}"
   transport="$(json_get "$CONF" transport)"; transport="${transport:-udp}"
   peer="$(json_get "$CONF" peer)"
@@ -794,49 +917,52 @@ fwd_apply() {
     fi
   fi
 
-  ensure_loose_rp_filter "$tun"
-  ensure_tun_network
+  ensure_tun_network wait
   sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
   sysctl -w net.ipv6.conf.all.forwarding=1 >/dev/null 2>&1 || true
   sysctl -w net.ipv6.bindv6only=0 >/dev/null 2>&1 || true
 
   fwd_flush_all
 
-  # 1. Unconditionally allow tunnel interface, tunnel subnets, and ICMP (IPv4 & IPv6)
+  # 1. Fast-path established/related traffic + allow tunnel interface, subnets, ICMP (IPv4 & IPv6)
+  iptables -I FORWARD 1 -m conntrack --ctstate ESTABLISHED,RELATED -m comment --comment aestun-fwd -j ACCEPT 2>/dev/null || true
+  iptables -I FORWARD 2 -i "$tun" -m comment --comment aestun-fwd -j ACCEPT 2>/dev/null || true
+  iptables -I FORWARD 2 -o "$tun" -m comment --comment aestun-fwd -j ACCEPT 2>/dev/null || true
   iptables -I INPUT 1 -i "$tun" -m comment --comment aestun-fwd -j ACCEPT 2>/dev/null || true
   iptables -I OUTPUT 1 -o "$tun" -m comment --comment aestun-fwd -j ACCEPT 2>/dev/null || true
   iptables -I INPUT 1 -s 10.8.0.0/24 -m comment --comment aestun-fwd -j ACCEPT 2>/dev/null || true
   iptables -I OUTPUT 1 -d 10.8.0.0/24 -m comment --comment aestun-fwd -j ACCEPT 2>/dev/null || true
-  iptables -I INPUT 1 -p icmp -s 10.8.0.0/24 -m comment --comment aestun-fwd -j ACCEPT 2>/dev/null || true
-  iptables -I OUTPUT 1 -p icmp -d 10.8.0.0/24 -m comment --comment aestun-fwd -j ACCEPT 2>/dev/null || true
-  iptables -I FORWARD 1 -i "$tun" -m comment --comment aestun-fwd -j ACCEPT 2>/dev/null || true
-  iptables -I FORWARD 1 -o "$tun" -m comment --comment aestun-fwd -j ACCEPT 2>/dev/null || true
   iptables -t nat -I POSTROUTING 1 -s 10.8.0.0/24 -o "$tun" -m comment --comment aestun-fwd -j ACCEPT 2>/dev/null || true
 
   if command -v ip6tables >/dev/null 2>&1; then
+    ip6tables -I FORWARD 1 -m conntrack --ctstate ESTABLISHED,RELATED -m comment --comment aestun-fwd -j ACCEPT 2>/dev/null || true
+    ip6tables -I FORWARD 2 -i "$tun" -m comment --comment aestun-fwd -j ACCEPT 2>/dev/null || true
+    ip6tables -I FORWARD 2 -o "$tun" -m comment --comment aestun-fwd -j ACCEPT 2>/dev/null || true
     ip6tables -I INPUT 1 -i "$tun" -m comment --comment aestun-fwd -j ACCEPT 2>/dev/null || true
     ip6tables -I OUTPUT 1 -o "$tun" -m comment --comment aestun-fwd -j ACCEPT 2>/dev/null || true
     ip6tables -I INPUT 1 -s fd00:aest:1::/64 -m comment --comment aestun-fwd -j ACCEPT 2>/dev/null || true
     ip6tables -I OUTPUT 1 -d fd00:aest:1::/64 -m comment --comment aestun-fwd -j ACCEPT 2>/dev/null || true
-    ip6tables -I FORWARD 1 -i "$tun" -m comment --comment aestun-fwd -j ACCEPT 2>/dev/null || true
-    ip6tables -I FORWARD 1 -o "$tun" -m comment --comment aestun-fwd -j ACCEPT 2>/dev/null || true
     ip6tables -I INPUT 1 -p ipv6-icmp -m comment --comment aestun-fwd -j ACCEPT 2>/dev/null || true
     ip6tables -I OUTPUT 1 -p ipv6-icmp -m comment --comment aestun-fwd -j ACCEPT 2>/dev/null || true
   fi
 
-  # 2. Clamp TCP MSS to PMTU on both directions of the tunnel (IPv4 and IPv6)
-  iptables -t mangle -I FORWARD 1 -o "$tun" -p tcp -m tcp --tcp-flags SYN,RST SYN \
-    -m comment --comment aestun-fwd -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
-  iptables -t mangle -I FORWARD 1 -i "$tun" -p tcp -m tcp --tcp-flags SYN,RST SYN \
-    -m comment --comment aestun-fwd -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
+  # 2. Deterministic TCP MSS clamping on both directions (prevents fragmentation stalls)
+  iptables -t mangle -I FORWARD 1 -o "$tun" -p tcp --tcp-flags SYN,RST SYN \
+    -m comment --comment aestun-fwd -j TCPMSS --set-mss "$mss4" 2>/dev/null || true
+  iptables -t mangle -I FORWARD 1 -i "$tun" -p tcp --tcp-flags SYN,RST SYN \
+    -m comment --comment aestun-fwd -j TCPMSS --set-mss "$mss4" 2>/dev/null || true
+  iptables -t mangle -I POSTROUTING 1 -o "$tun" -p tcp --tcp-flags SYN,RST SYN \
+    -m comment --comment aestun-fwd -j TCPMSS --set-mss "$mss4" 2>/dev/null || true
   if command -v ip6tables >/dev/null 2>&1; then
-    ip6tables -t mangle -I FORWARD 1 -o "$tun" -p tcp -m tcp --tcp-flags SYN,RST SYN \
-      -m comment --comment aestun-fwd -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
-    ip6tables -t mangle -I FORWARD 1 -i "$tun" -p tcp -m tcp --tcp-flags SYN,RST SYN \
-      -m comment --comment aestun-fwd -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
+    ip6tables -t mangle -I FORWARD 1 -o "$tun" -p tcp --tcp-flags SYN,RST SYN \
+      -m comment --comment aestun-fwd -j TCPMSS --set-mss "$mss6" 2>/dev/null || true
+    ip6tables -t mangle -I FORWARD 1 -i "$tun" -p tcp --tcp-flags SYN,RST SYN \
+      -m comment --comment aestun-fwd -j TCPMSS --set-mss "$mss6" 2>/dev/null || true
+    ip6tables -t mangle -I POSTROUTING 1 -o "$tun" -p tcp --tcp-flags SYN,RST SYN \
+      -m comment --comment aestun-fwd -j TCPMSS --set-mss "$mss6" 2>/dev/null || true
   fi
 
-  # 3. Unconditionally allow all carrier packets from/to the peer server IP (IPv4 & IPv6)
+  # 3. Allow all carrier packets from/to the peer server IP (IPv4 & IPv6)
   if [[ -n "$peer_v4" ]]; then
     iptables -I INPUT 1 -s "$peer_v4" -m comment --comment aestun-fwd -j ACCEPT 2>/dev/null || true
     iptables -I OUTPUT 1 -d "$peer_v4" -m comment --comment aestun-fwd -j ACCEPT 2>/dev/null || true
@@ -846,8 +972,8 @@ fwd_apply() {
     ip6tables -I OUTPUT 1 -d "$peer_v6" -m comment --comment aestun-fwd -j ACCEPT 2>/dev/null || true
   fi
 
-  # 4. Open main carrier listen port & all hop ports (both UDP and TCP, IPv4 and IPv6)
-  if [[ -n "$lport" ]]; then
+  # 4. Open main carrier listen port & hop ports (strictly scoped REDIRECT to peer IP only)
+  if is_port "$lport"; then
     iptables -I INPUT 1 -p udp --dport "$lport" -m comment --comment aestun-fwd -j ACCEPT 2>/dev/null || true
     iptables -I INPUT 1 -p tcp --dport "$lport" -m comment --comment aestun-fwd -j ACCEPT 2>/dev/null || true
     if command -v ip6tables >/dev/null 2>&1; then
@@ -864,42 +990,31 @@ try:
     c=json.load(open(sys.argv[1]))
     h=c.get("hop",{})
     if isinstance(h,dict) and h.get("enabled"):
-        print(" ".join(str(x) for x in h.get("ports",[])))
+        print(" ".join(str(x) for x in h.get("ports",[]) if str(x).isdigit()))
 except Exception:
     pass
 PY
 )"
     for p in $hop_ports; do
+      is_port "$p" || continue
       iptables -I INPUT 1 -p udp --dport "$p" -m comment --comment aestun-fwd -j ACCEPT 2>/dev/null || true
       iptables -I INPUT 1 -p tcp --dport "$p" -m comment --comment aestun-fwd -j ACCEPT 2>/dev/null || true
       if command -v ip6tables >/dev/null 2>&1; then
         ip6tables -I INPUT 1 -p udp --dport "$p" -m comment --comment aestun-fwd -j ACCEPT 2>/dev/null || true
         ip6tables -I INPUT 1 -p tcp --dport "$p" -m comment --comment aestun-fwd -j ACCEPT 2>/dev/null || true
       fi
-      if [[ -n "$lport" && "$p" != "$lport" ]]; then
+      if is_port "$lport" && [[ "$p" != "$lport" ]]; then
         if [[ -n "$peer_v4" ]]; then
           iptables -t nat -I PREROUTING 1 ! -i "$tun" -s "$peer_v4" -p udp --dport "$p" \
             -m comment --comment aestun-fwd -j REDIRECT --to-ports "$lport" 2>/dev/null || true
           iptables -t nat -I PREROUTING 1 ! -i "$tun" -s "$peer_v4" -p tcp --dport "$p" \
             -m comment --comment aestun-fwd -j REDIRECT --to-ports "$lport" 2>/dev/null || true
-        else
-          iptables -t nat -I PREROUTING 1 ! -i "$tun" -p udp --dport "$p" \
-            -m comment --comment aestun-fwd -j REDIRECT --to-ports "$lport" 2>/dev/null || true
-          iptables -t nat -I PREROUTING 1 ! -i "$tun" -p tcp --dport "$p" \
-            -m comment --comment aestun-fwd -j REDIRECT --to-ports "$lport" 2>/dev/null || true
         fi
-        if command -v ip6tables >/dev/null 2>&1; then
-          if [[ -n "$peer_v6" ]]; then
-            ip6tables -t nat -I PREROUTING 1 ! -i "$tun" -s "$peer_v6" -p udp --dport "$p" \
-              -m comment --comment aestun-fwd -j REDIRECT --to-ports "$lport" 2>/dev/null || true
-            ip6tables -t nat -I PREROUTING 1 ! -i "$tun" -s "$peer_v6" -p tcp --dport "$p" \
-              -m comment --comment aestun-fwd -j REDIRECT --to-ports "$lport" 2>/dev/null || true
-          else
-            ip6tables -t nat -I PREROUTING 1 ! -i "$tun" -p udp --dport "$p" \
-              -m comment --comment aestun-fwd -j REDIRECT --to-ports "$lport" 2>/dev/null || true
-            ip6tables -t nat -I PREROUTING 1 ! -i "$tun" -p tcp --dport "$p" \
-              -m comment --comment aestun-fwd -j REDIRECT --to-ports "$lport" 2>/dev/null || true
-          fi
+        if [[ -n "$peer_v6" ]] && command -v ip6tables >/dev/null 2>&1; then
+          ip6tables -t nat -I PREROUTING 1 ! -i "$tun" -s "$peer_v6" -p udp --dport "$p" \
+            -m comment --comment aestun-fwd -j REDIRECT --to-ports "$lport" 2>/dev/null || true
+          ip6tables -t nat -I PREROUTING 1 ! -i "$tun" -s "$peer_v6" -p tcp --dport "$p" \
+            -m comment --comment aestun-fwd -j REDIRECT --to-ports "$lport" 2>/dev/null || true
         fi
       fi
     done
@@ -907,7 +1022,7 @@ PY
 
   [[ -n "$pip_ip" ]] || { warn "fwd_apply: peer_ip missing from config, skipping DNAT."; return 1; }
 
-  # 5. Apply user port forwards (IPv4 & IPv6)
+  # 5. Apply user port forwards using fast static SNAT (no MASQUERADE lookup overhead)
   local rows; rows="$(fwd_list_from_conf)"
   local port tport proto n=0
   while read -r port tport proto; do
@@ -930,45 +1045,44 @@ PY
       fi
       iptables -t nat -A POSTROUTING -o "$tun" -p "$pr" --dport "$tport" -d "$pip_ip" \
         -m comment --comment aestun-fwd \
-        -j MASQUERADE 2>/dev/null || true
-      iptables -I INPUT 1 -p "$pr" --dport "$port" -m comment --comment aestun-fwd -j ACCEPT 2>/dev/null || true
+        -j SNAT --to-source "$lip_ip" 2>/dev/null || true
 
-      if command -v ip6tables >/dev/null 2>&1 && [[ -n "$peer_ip6" ]]; then
+      if command -v ip6tables >/dev/null 2>&1 && [[ -n "$pip_ip6" ]]; then
         if [[ -n "$peer_v6" ]]; then
           ip6tables -t nat -A PREROUTING ! -i "$tun" ! -s "$peer_v6" ! -d fd00:aest:1::/64 -p "$pr" --dport "$port" \
             -m comment --comment aestun-fwd \
-            -j DNAT --to-destination "[${peer_ip6}]:${tport}" 2>/dev/null || true
+            -j DNAT --to-destination "[${pip_ip6}]:${tport}" 2>/dev/null || true
         else
           ip6tables -t nat -A PREROUTING ! -i "$tun" ! -d fd00:aest:1::/64 -p "$pr" --dport "$port" \
             -m comment --comment aestun-fwd \
-            -j DNAT --to-destination "[${peer_ip6}]:${tport}" 2>/dev/null || true
+            -j DNAT --to-destination "[${pip_ip6}]:${tport}" 2>/dev/null || true
         fi
-        ip6tables -t nat -A POSTROUTING -o "$tun" -p "$pr" --dport "$tport" -d "$peer_ip6" \
+        ip6tables -t nat -A POSTROUTING -o "$tun" -p "$pr" --dport "$tport" -d "$pip_ip6" \
           -m comment --comment aestun-fwd \
-          -j MASQUERADE 2>/dev/null || true
-        ip6tables -I INPUT 1 -p "$pr" --dport "$port" -m comment --comment aestun-fwd -j ACCEPT 2>/dev/null || true
+          -j SNAT --to-source "$lip_ip6" 2>/dev/null || true
       fi
       n=$(( n + 1 ))
     done
   done <<< "$rows"
 
-  # 6. Clear stale peer conntrack state so NAT REDIRECT rules take effect immediately
-  if command -v conntrack >/dev/null 2>&1; then
+  # 6. Clear peer conntrack ONLY when explicitly requested (config/port change)
+  if [[ "$flush_ct" == "flush-ct" ]] && command -v conntrack >/dev/null 2>&1; then
     [[ -n "$peer_v4" ]] && { conntrack -D -s "$peer_v4" >/dev/null 2>&1 || true; conntrack -D -d "$peer_v4" >/dev/null 2>&1 || true; }
-    [[ -n "$peer_v6" ]] && { conntrack -D -s "$peer_v6" >/dev/null 2>&1 || true; conntrack -D -d "$peer_v6" >/dev/null 2>&1 || true; }
+    [[ -n "$peer_v6" ]] && { conntrack -D -f ipv6 -s "$peer_v6" >/dev/null 2>&1 || true; conntrack -D -f ipv6 -d "$peer_v6" >/dev/null 2>&1 || true; }
   fi
 
   if (( n > 0 )); then
-    msg "Applied ${n} port-forward rule(s) over ${tun} -> ${pip_ip}."
+    msg "Applied ${n} port-forward rule(s) over ${tun} -> ${pip_ip} (SNAT + MSS=${mss4})."
   fi
   return 0
 }
 
 fwd_rule() {
   case "${1:-}" in
-    add) fwd_apply ;;
+    pre) fwd_pre ;;
+    add) fwd_apply "${2:-no}" ;;
     del) fwd_flush_all; return 0 ;;
-    *) echo "usage: $0 fwd-rule {add|del}" >&2; return 1 ;;
+    *) echo "usage: $0 fwd-rule {pre|add|del}" >&2; return 1 ;;
   esac
 }
 
@@ -1050,7 +1164,7 @@ fwd_wizard_collect() {
 fwd_menu() {
   while true; do
     clear
-    hdr "Port Forwarding (DNAT + MASQUERADE)"
+    hdr "Port Forwarding (DNAT + Static SNAT)"
     if [[ ! -f "$CONF" ]]; then warn "Set up the tunnel first."; pause; return; fi
     local role; role="$(json_get "$CONF" role)"
     [[ "$role" == "a" ]] || printf '%sNote: forwarding is normally configured on the Iran (role a) server.%s\n\n' "$Y" "$N"
@@ -1117,10 +1231,10 @@ EOF
 }
 
 # =============================================================================
-#  Streamlined Interactive Setup (Protocol prompt + IPv4/IPv6 support + Auto-Y defaults)
+#  Streamlined Interactive Setup (High-Speed Stable Defaults + IPv4/IPv6)
 # =============================================================================
 interactive_setup() {
-  hdr "aestun Tunnel Setup (IPv4 & IPv6)"
+  hdr "aestun Tunnel Setup (High-Speed IPv4 & IPv6)"
   sync_mgr_bin
   ensure_deps
   sync_clock_http
@@ -1143,7 +1257,7 @@ interactive_setup() {
   # 2. Connection Protocol (1 = tcp, 2 = udp)
   printf '\n%sConnection protocol (must match on BOTH servers):%s\n' "$BOLD" "$N"
   printf '  %s1%s) tcp\n' "$C" "$N"
-  printf '  %s2%s) udp\n' "$C" "$N"
+  printf '  %s2%s) udp (faster, lower latency)\n' "$C" "$N"
   local proto_sel; proto_sel="$(ask "Select" "2")" || return 1
   if [[ "$proto_sel" == "1" || "${proto_sel,,}" == "tcp" ]]; then
     CFG_TRANSPORT="tcp"
@@ -1151,17 +1265,15 @@ interactive_setup() {
     CFG_TRANSPORT="udp"
   fi
 
-  # 3. Shared Key (Identical on both servers automatically)
+  # 3. Shared Key & Fixed Cipher/Obfuscation
   CFG_KEY="${AESTUN_PSK:-$DEFAULT_PSK}"
-
-  # 4. Fixed identical Cipher & Obfuscation on both ends
   CFG_CIPHER="aes-gcm"
   CFG_OBFS="quic"
   CFG_SNI="www.play.google.com"
   CFG_LISTEN_PORT="$DEFAULT_PORT"
   is_port "$CFG_LISTEN_PORT" || CFG_LISTEN_PORT=51456
 
-  # 5. Remote Server Public IP (supports IPv4, IPv6, or domain)
+  # 4. Remote Server Public IP (supports IPv4, IPv6, or domain)
   printf '\n'
   local raw_host phost
   while true; do
@@ -1175,85 +1287,69 @@ interactive_setup() {
   done
   CFG_PEER="$(format_peer_endpoint "$phost" "$CFG_LISTEN_PORT")"
   if is_ipv6 "$phost"; then
-    msg "Remote endpoint configured over IPv6: ${CFG_PEER} (${CFG_TRANSPORT})"
+    CFG_MTU=1280
+    msg "Remote endpoint configured over IPv6: ${CFG_PEER} (${CFG_TRANSPORT}, MTU=${CFG_MTU})"
   else
-    msg "Remote endpoint configured over IPv4/Host: ${CFG_PEER} (${CFG_TRANSPORT})"
+    CFG_MTU=1360
+    msg "Remote endpoint configured over IPv4/Host: ${CFG_PEER} (${CFG_TRANSPORT}, MTU=${CFG_MTU})"
   fi
 
-  # 6. Automatic Tunnel Parameters, DPI Logging & Anti-DPI Hardening
+  # 5. High-Speed, Uncapped, Stable Tunnel Parameters
   CFG_TUN="tun0"
-  CFG_MTU=1280
-  CFG_TXQ=1000
-  CFG_PAD=64
+  CFG_TXQ=10000
+  CFG_PAD=0
   CFG_REKEY=3600
-  CFG_KA=25
-  CFG_BUF=8388608
+  CFG_KA=10
+  CFG_BUF="$(recommended_sock_buf)"
 
-  CFG_DPI=true
-  CFG_DPI_PROBE=true
+  CFG_DPI=false
+  CFG_DPI_PROBE=false
 
-  if [[ "$CFG_TRANSPORT" == "tcp" ]]; then
-    CFG_DESYNC=false
-    CFG_DESYNC_REP=4
-    CFG_DESYNC_BADSUM=false
-    CFG_SPLIT=false
-    CFG_JUNK=true
-    CFG_JUNK_COUNT=8
-    CFG_HOP=false
-    CFG_HOP_PORTS="443, 8443, 2053, 2083, 2087, 2096"
-    CFG_HOP_INT=30
-  else
-    CFG_DESYNC=true
-    CFG_DESYNC_REP=4
-    CFG_DESYNC_BADSUM=false
-    CFG_SPLIT=false
-    CFG_JUNK=true
-    CFG_JUNK_COUNT=8
-    CFG_HOP=true
-    CFG_HOP_PORTS="443, 8443, 2053, 2083, 2087, 2096"
-    CFG_HOP_INT=30
-  fi
+  # Clean high-speed profile by default (prevents ISP UDP rate-limit & 30s hop stalls)
+  CFG_DESYNC=false
+  CFG_DESYNC_REP=4
+  CFG_DESYNC_BADSUM=false
+  CFG_SPLIT=false
+  CFG_JUNK=false
+  CFG_JUNK_COUNT=4
+  CFG_HOP=false
+  CFG_HOP_PORTS="443, 8443, 2053, 2083, 2087, 2096"
+  CFG_HOP_INT=180
 
   printf '\n'
   msg "Tunnel endpoints : ${CFG_LOCAL_IP} <-> ${CFG_PEER_IP} (${CFG_TUN}, MTU ${CFG_MTU}, proto=${CFG_TRANSPORT})"
-  msg "Tunnel parameters: txq=${CFG_TXQ}, pad=${CFG_PAD}, rekey=${CFG_REKEY}s, keepalive=${CFG_KA}s, buf=${CFG_BUF}"
-  msg "DPI & probe log  : enabled=Y, round-trip probes=Y"
-  msg "Anti-DPI modules : desync=${CFG_DESYNC}, junk=${CFG_JUNK}, port-hop=${CFG_HOP}"
+  msg "Speed profile    : Max Speed & Stability (buf=$(human "$CFG_BUF"), txq=${CFG_TXQ}, pad=0, keepalive=${CFG_KA}s)"
+  msg "Anti-DPI extras  : obfs=${CFG_OBFS}, desync=off, junk=off, hop=off (configurable in menu 11)"
 
-  # 7. Port Forwarding (asked only on Iran server)
+  # 6. Port Forwarding (asked only on Iran server)
   CFG_FWD_JSON="[]"
   if [[ "$CFG_ROLE" == "a" ]]; then
     fwd_wizard_collect
   fi
 
   write_config
-  ensure_sock_buf_ceiling 16777216
-  ensure_loose_rp_filter "$CFG_TUN"
   write_service
   systemctl daemon-reload
 
-  # 8. Apply Ubuntu Network Optimization & IP Forwarding (IPv4 + IPv6) automatically
-  apply_network_opt "bbr" "16777216" "1"
+  # 7. Apply Uncapped Network Optimization & IP Forwarding (IPv4 + IPv6)
+  apply_network_opt "bbr" "$(recommended_sysctl_buf)" "1"
 
-  # 9. Apply firewall & start service, ensure tun0 IPs/routes, enable watchdog
-  fwd_apply
-  systemctl enable --now aestun >/dev/null 2>&1 || true
+  # 8. Enable & restart service (ExecStartPost applies tun0 + firewall/NAT/MSS cleanly)
+  systemctl enable aestun >/dev/null 2>&1 || true
   systemctl restart aestun >/dev/null 2>&1 && msg "Service enabled and started."
   sleep 1
-  ensure_tun_network
-  fwd_apply
+  fwd_apply flush-ct
   write_watchdog_units
 
   printf '\n'
   msg "Done on the ${CFG_ROLE^^} side (${CFG_LOCAL_IP} -> ${CFG_PEER_IP})."
   printf '\n'; hdr "Quick self-check on THIS side (no ping)"
-  sleep 2
+  sleep 1
   post_install_check
   return 0
 }
 
 # Local-only post-install check — service/interface/port/firewall state.
-# Deliberately does NOT ping the peer (use option 4 for that, any time).
 post_install_check() {
   [[ -f "$CONF" ]] || return 0
   local transport port svc_state tun
@@ -1268,8 +1364,8 @@ post_install_check() {
     err "service: ${svc_state} — check: journalctl -u aestun -n 50"
   fi
 
-  if ip link show "$tun" >/dev/null 2>&1 && ip link show "$tun" 2>/dev/null | grep -q "state UP\|UNKNOWN"; then
-    msg "interface ${tun}: up"
+  if ip link show "$tun" >/dev/null 2>&1 && ip link show "$tun" 2>/dev/null | grep -qE "state (UP|UNKNOWN)"; then
+    msg "interface ${tun}: up (MTU $(cat "/sys/class/net/${tun}/mtu" 2>/dev/null || echo '-'), txq $(cat "/sys/class/net/${tun}/tx_queue_len" 2>/dev/null || echo '-'))"
   else
     warn "interface ${tun}: not up yet (may still be negotiating)"
   fi
@@ -1311,9 +1407,9 @@ service_menu() {
 EOF
     local __c; __c="$(ask 'Select' '0')" || return
     case "$__c" in
-      1) svc start; sleep 1; ensure_tun_network; fwd_apply; pause ;;
+      1) svc start; pause ;;
       2) svc stop; pause ;;
-      3) svc restart; sleep 1; ensure_tun_network; fwd_apply; pause ;;
+      3) svc restart; pause ;;
       4) svc enable; pause ;;
       5) svc disable; pause ;;
       6) systemctl --no-pager status aestun | head -n 25; pause ;;
@@ -1353,7 +1449,7 @@ monitor() {
 
     local link="down" link_c="$R"
     if ip link show "$iface" >/dev/null 2>&1; then
-      if ip link show "$iface" 2>/dev/null | grep -q "state UP\|UNKNOWN"; then link="up"; link_c="$G"; fi
+      if ip link show "$iface" 2>/dev/null | grep -qE "state (UP|UNKNOWN)"; then link="up"; link_c="$G"; fi
     fi
 
     local age="-" age_c="$Y"
@@ -1412,8 +1508,7 @@ monitor() {
 # ------------------------------------------------------------------- connectivity
 diag_report() {
   [[ -f "$CONF" ]] || { err "Set up the tunnel first."; return 1; }
-  ensure_tun_network
-  fwd_apply >/dev/null 2>&1 || true
+  ensure_tun_network nowait
 
   local transport port peer host peer_ip pip_ip tun listen ok=1
   transport="$(json_get "$CONF" transport)"; transport="${transport:-udp}"
@@ -1440,8 +1535,8 @@ diag_report() {
   fi
 
   if ip link show "$tun" >/dev/null 2>&1; then
-    if ip link show "$tun" 2>/dev/null | grep -q "state UP\|UNKNOWN"; then
-      msg "interface ${tun}: up ($(ip -4 -o addr show dev "$tun" 2>/dev/null | awk '{print $4}' | head -1))"
+    if ip link show "$tun" 2>/dev/null | grep -qE "state (UP|UNKNOWN)"; then
+      msg "interface ${tun}: up ($(ip -4 -o addr show dev "$tun" 2>/dev/null | awk '{print $4}' | head -1), MTU $(cat "/sys/class/net/${tun}/mtu" 2>/dev/null || echo '-'))"
     else
       err "interface ${tun}: exists but is DOWN"; ok=0
     fi
@@ -1465,7 +1560,7 @@ diag_report() {
 
   local af; af="$(json_get "$STATS" auth_fail)"; : "${af:=0}"
   if (( af > 0 )); then
-    warn "auth_fail=${af} detected — ensure BOTH servers use the exact same key (re-run option 1 on both servers)."
+    warn "auth_fail=${af} detected — ensure BOTH servers use the exact same key."
   fi
 
   if [[ -n "$host" ]] && is_ipv6 "$host"; then
@@ -1515,8 +1610,7 @@ edit_config() {
   if confirm "Restart the service and re-apply forwarding rules?"; then
     systemctl restart aestun && msg "Service restarted."
     sleep 1
-    ensure_tun_network
-    fwd_apply
+    fwd_apply flush-ct
   fi
   pause
 }
@@ -1577,18 +1671,18 @@ show_config() {
 netopt_menu() {
   while true; do
     clear
-    hdr "Network Optimization"
+    hdr "Network Optimization & Bandwidth Uncap"
     cat <<EOF
 
-  ${C}1${N}) Show current settings
-  ${C}2${N}) Apply / re-apply tuning (BBR + 16MB buffers + IP forwarding)
+  ${C}1${N}) Show current kernel & buffer settings
+  ${C}2${N}) Apply / re-apply uncapped tuning (BBR + FQ + High Buffers + UDP Mem)
   ${C}3${N}) Remove tuning
   ${C}0${N}) Back
 EOF
     local __c; __c="$(ask 'Select' '0')" || return
     case "$__c" in
       1) show_network_opt; pause ;;
-      2) apply_network_opt "bbr" "16777216" "1"; pause ;;
+      2) apply_network_opt "bbr" "$(recommended_sysctl_buf)" "1"; pause ;;
       3) remove_network_opt; pause ;;
       0) return ;;
       *) warn "Invalid option"; sleep 1 ;;
@@ -1648,11 +1742,11 @@ zap_enable() {
 
   if [[ "$transport" == "udp" ]]; then
     filter_flag="--filter-udp"
-    desync="${filter_flag}=${ports} --dpi-desync=fake --dpi-desync-any-protocol=1 --dpi-desync-repeats=6 --dpi-desync-fooling=badsum"
+    desync="${filter_flag}=${ports} --dpi-desync=fake --dpi-desync-any-protocol=1 --dpi-desync-repeats=4 --dpi-desync-autottl=2"
   else
     filter_flag="--filter-tcp"
     desync="${filter_flag}=${ports} --dpi-desync=multisplit --dpi-desync-split-pos=1,4,8"
-    desync+=" --new --dpi-desync=fake --dpi-desync-any-protocol=1 --dpi-desync-cutoff=n8 --dpi-desync-repeats=2 --dpi-desync-fooling=badsum"
+    desync+=" --new --dpi-desync=fake --dpi-desync-any-protocol=1 --dpi-desync-cutoff=n8 --dpi-desync-repeats=2 --dpi-desync-autottl=2"
   fi
   printf 'Carrier = %s%s / %s:%s%s  (watching ports: %s)\n' "$W" "$transport" "$host" "$port" "$N" "$ports"
 
@@ -1686,7 +1780,7 @@ EOF
   systemctl daemon-reload
   systemctl enable aestun-zapret >/dev/null 2>&1
   systemctl restart aestun-zapret >/dev/null 2>&1 && msg "zapret enabled (${transport}/${ports} desync via nfqws)."
-  sleep 3
+  sleep 2
   local fired; fired="$(awk -v q="$qnum" '$1==q {print $8}' /proc/net/netfilter/nfnetlink_queue 2>/dev/null)"
   if [[ -n "$fired" && "$fired" -gt 0 ]]; then
     msg "Desync fired on ${fired} carrier packet(s)."
@@ -1760,23 +1854,24 @@ uninstall_all() {
     pause
     return
   fi
-  local port; port="$(json_get "$CONF" listen)"; port="${port##*:}"
-  local iface; iface="$(json_get "$CONF" tun_name)"; iface="${iface:-tun0}"
+  local port="" iface="tun0"
+  if [[ -f "$CONF" ]]; then
+    port="$(json_get "$CONF" listen)"; port="${port##*:}"
+    iface="$(json_get "$CONF" tun_name)"; iface="${iface:-tun0}"
+  fi
   fwd_rule del 2>/dev/null || true
   systemctl disable --now aestun >/dev/null 2>&1 || true
   systemctl disable --now aestun-watchdog.timer >/dev/null 2>&1 || true
   zap_rule del 2>/dev/null || true
   systemctl disable --now aestun-zapret >/dev/null 2>&1 || true
-  rm -f "$SERVICE" "$ZAP_SERVICE" "$ZAP_RULES" "$FWD_SERVICE" "$WATCHDOG_SERVICE" "$WATCHDOG_TIMER" "$BIN_DST"
+  rm -f "$SERVICE" "$ZAP_SERVICE" "$ZAP_RULES" "$FWD_SERVICE" "$WATCHDOG_SERVICE" "$WATCHDOG_TIMER" "$BIN_DST" "$MGR_DST"
   systemctl daemon-reload
   ip link del "$iface" 2>/dev/null || true
-  if [[ -n "$port" ]]; then
+  if is_port "$port"; then
     close_firewall "$port" udp
     close_firewall "$port" tcp
   fi
   remove_network_opt
-  rm -f /etc/sysctl.d/98-aestun-bufmin.conf /etc/sysctl.d/97-aestun-rpfilter.conf
-  sysctl --system >/dev/null 2>&1 || true
   rm -rf "$CONF_DIR" "$ZAPRET_DIR"
   msg "Everything removed."
   pause
@@ -1791,16 +1886,26 @@ dpi_enabled_in_cfg() {
 import json,sys
 try:
     c=json.load(open(sys.argv[1]))
-    d=c.get("dpi_log",{"enabled":True})
-    sys.exit(0 if d.get("enabled",True) else 1)
+    d=c.get("dpi_log",{"enabled":False})
+    sys.exit(0 if d.get("enabled",False) else 1)
 except Exception:
     sys.exit(1)
 PY
 }
 
 dpi_log_path() {
-  local p
-  p="$(sed -n 's/.*"path"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$CONF" 2>/dev/null | tail -1)"
+  local p=""
+  if [[ -f "$CONF" ]] && command -v python3 >/dev/null 2>&1; then
+    p="$(python3 - "$CONF" <<'PY' 2>/dev/null
+import json,sys
+try:
+    c=json.load(open(sys.argv[1]))
+    print(c.get("dpi_log",{}).get("path",""))
+except Exception:
+    pass
+PY
+)"
+  fi
   printf '%s' "${p:-$DPI_LOG}"
 }
 
@@ -1813,8 +1918,9 @@ import json,sys
 p,want,lp=sys.argv[1],sys.argv[2]=="true",sys.argv[3]
 with open(p) as fp:
     c=json.load(fp)
-d=c.setdefault("dpi_log",{"path":lp,"probe":True})
+d=c.setdefault("dpi_log",{"path":lp,"probe":want})
 d["enabled"]=want
+d["probe"]=want
 with open(p,"w") as fp:
     json.dump(c,fp,indent=2)
 PY
@@ -1822,9 +1928,6 @@ PY
   msg "dpi_log.enabled = $want"
   if ask_yn "Restart aestun now to apply" "Y"; then
     systemctl restart aestun && msg "restarted."
-    sleep 1
-    ensure_tun_network
-    fwd_apply
   fi
 }
 
@@ -1886,7 +1989,7 @@ dpi_selftest() {
 }
 
 # =============================================================================
-#  Anti-DPI hardening menu (desync / junk / port-hop / split)
+#  Anti-DPI & Speed Profile Menu (desync / junk / port-hop / split / presets)
 # =============================================================================
 antidpi_state() {
   [[ -f "$CONF" ]] || { printf 'no-config'; return; }
@@ -1897,8 +2000,50 @@ with open(sys.argv[1]) as fp:
 def st(k):
     v=c.get(k,{})
     return "on" if isinstance(v,dict) and v.get("enabled") else "off"
-print("desync=%s junk=%s hop=%s split=%s"%(st("desync"),st("junk"),st("hop"),st("split")))
+print("pad=%s ka=%ss desync=%s junk=%s hop=%s split=%s"%(
+    c.get("pad_max",0), c.get("keepalive",10),
+    st("desync"), st("junk"), st("hop"), st("split")))
 PY
+}
+
+antidpi_apply_preset() {
+  [[ -f "$CONF" ]] || { err "Set up the tunnel first."; return 1; }
+  local mode="$1" buf
+  buf="$(recommended_sock_buf)"
+  python3 - "$CONF" "$mode" "$buf" <<'PY'
+import json,sys
+p,mode,buf=sys.argv[1],sys.argv[2],int(sys.argv[3])
+with open(p) as fp:
+    c=json.load(fp)
+c["rcvbuf"]=buf
+c["sndbuf"]=buf
+c["txqueuelen"]=10000
+c["keepalive"]=10
+if mode=="speed":
+    c["pad_max"]=0
+    c.setdefault("desync",{})["enabled"]=False
+    c.setdefault("junk",{})["enabled"]=False
+    c.setdefault("hop",{})["enabled"]=False
+    c.setdefault("split",{})["enabled"]=False
+    c.setdefault("dpi_log",{})["enabled"]=False
+    c["dpi_log"]["probe"]=False
+elif mode=="balanced":
+    c["pad_max"]=16
+    c.setdefault("desync",{})["enabled"]=False
+    c.setdefault("junk",{}).update({"enabled":True,"count":4,"min_ms":5,"max_ms":25})
+    c.setdefault("hop",{})["enabled"]=False
+    c.setdefault("split",{})["enabled"]=False
+elif mode=="heavy":
+    c["pad_max"]=32
+    c.setdefault("desync",{}).update({"enabled":True,"repeats":3,"autottl":True,"delta":-1,"badsum":False})
+    c.setdefault("junk",{}).update({"enabled":True,"count":6,"min_ms":5,"max_ms":30})
+    c.setdefault("hop",{}).update({"enabled":True,"ports":c.get("hop",{}).get("ports",[443,8443,2053,2083,2087,2096]),"interval":180})
+    c.setdefault("split",{})["enabled"]=False
+with open(p,"w") as fp:
+    json.dump(c,fp,indent=2)
+PY
+  chmod 600 "$CONF"
+  msg "Applied '${mode}' profile to ${CONF}. (Apply the SAME profile on the other server if hop changed.)"
 }
 
 antidpi_set() {
@@ -1910,9 +2055,9 @@ with open(p) as fp:
     c=json.load(fp)
 c.setdefault(mod,{})["enabled"]=want
 d=c[mod]
-if mod=="desync": d.setdefault("repeats",4); d.setdefault("autottl",True); d.setdefault("delta",-1); d.setdefault("badsum",False)
-if mod=="junk":   d.setdefault("count",8); d.setdefault("min_ms",5); d.setdefault("max_ms",50)
-if mod=="hop":    d.setdefault("ports",[443,8443,2053,2083,2087,2096]); d.setdefault("interval",30)
+if mod=="desync": d.setdefault("repeats",3); d.setdefault("autottl",True); d.setdefault("delta",-1); d.setdefault("badsum",False)
+if mod=="junk":   d.setdefault("count",4); d.setdefault("min_ms",5); d.setdefault("max_ms",25)
+if mod=="hop":    d.setdefault("ports",[443,8443,2053,2083,2087,2096]); d.setdefault("interval",180)
 if mod=="split":  d.setdefault("frag_pos",24)
 with open(p,"w") as fp:
     json.dump(c,fp,indent=2)
@@ -1921,8 +2066,7 @@ PY
 }
 
 antidpi_set_hop_ports() {
-  local hp transport
-  transport="$(json_get "$CONF" transport)"; transport="${transport:-udp}"
+  local hp
   hp="$(ask "Port set (comma separated, IDENTICAL on BOTH servers)" "443,8443,2053,2083,2087,2096")"
   hp="$(printf '%s' "$hp" | tr -d ' ')"
   python3 - "$CONF" "$hp" <<'PY'
@@ -1944,36 +2088,47 @@ PY
 }
 
 antidpi_menu() {
+  local changed=0
   while true; do
     clear
     local state; state="$(antidpi_state)"
-    hdr "Anti-DPI Hardening (${state})"
+    hdr "Speed & Anti-DPI Hardening (${state})"
     cat <<EOF
 
-  ${C}1${N}) Toggle desync (fake QUIC injector)
-  ${C}2${N}) Toggle junk (flow-start cover packets)
-  ${C}3${N}) Toggle port hopping (keyed port rotation)
-  ${C}4${N}) Toggle split (IP-fragment fakes)
-  ${C}5${N}) Configure port-hopping ports
-  ${C}0${N}) Back
+  ${G}Presets (recommended):${N}
+  ${C}1${N}) Max Speed & Stability  (pad=0, desync/junk/hop/split=off, uncapped)
+  ${C}2${N}) Balanced Anti-DPI      (pad=16, light junk, no hop stalls)
+  ${C}3${N}) Heavy Anti-DPI         (pad=32, desync + junk + 180s port-hop)
+
+  ${G}Manual toggles:${N}
+  ${C}4${N}) Toggle desync (fake QUIC injector)
+  ${C}5${N}) Toggle junk (flow-start cover packets)
+  ${C}6${N}) Toggle port hopping (keyed port rotation)
+  ${C}7${N}) Toggle split (IP-fragment fakes)
+  ${C}8${N}) Configure port-hopping ports
+  ${C}0${N}) Back & Apply
 EOF
     local c; c="$(ask 'Select' '0')" || return
     case "$c" in
-      1) if [[ "$state" == *desync=on* ]]; then antidpi_set desync false; else antidpi_set desync true; fi ;;
-      2) if [[ "$state" == *junk=on* ]]; then antidpi_set junk false; else antidpi_set junk true; fi ;;
-      3) if [[ "$state" == *hop=on* ]]; then
+      1) antidpi_apply_preset speed; changed=1; sleep 1 ;;
+      2) antidpi_apply_preset balanced; changed=1; sleep 1 ;;
+      3) antidpi_apply_preset heavy; changed=1; sleep 1 ;;
+      4) if [[ "$state" == *desync=on* ]]; then antidpi_set desync false; else antidpi_set desync true; fi; changed=1 ;;
+      5) if [[ "$state" == *junk=on* ]]; then antidpi_set junk false; else antidpi_set junk true; fi; changed=1 ;;
+      6) if [[ "$state" == *hop=on* ]]; then
            antidpi_set hop false
          else
            antidpi_set hop true
            antidpi_set_hop_ports
-         fi ;;
-      4) if [[ "$state" == *split=on* ]]; then antidpi_set split false; else antidpi_set split true; fi ;;
-      5) antidpi_set_hop_ports; pause ;;
+         fi; changed=1 ;;
+      7) if [[ "$state" == *split=on* ]]; then antidpi_set split false; else antidpi_set split true; fi; changed=1 ;;
+      8) antidpi_set_hop_ports; changed=1; pause ;;
       0)
-        systemctl restart aestun >/dev/null 2>&1 || true
-        sleep 1
-        ensure_tun_network
-        fwd_apply >/dev/null 2>&1 || true
+        if (( changed == 1 )); then
+          systemctl restart aestun >/dev/null 2>&1 || true
+          sleep 1
+          fwd_apply flush-ct >/dev/null 2>&1 || true
+        fi
         return ;;
       *) warn "Invalid option"; sleep 1 ;;
     esac
@@ -1981,10 +2136,10 @@ EOF
 }
 
 # =============================================================================
-#  Auto-test
+#  Auto-test (uncapped iperf3 + safe password cleanup)
 # =============================================================================
 autotest() {
-  clear; hdr "Auto-Test Methods & Protocols"
+  clear; hdr "Auto-Test Methods & Protocols (Uncapped)"
   [[ -f "$CONF" ]] || { err "Set up the tunnel first."; pause; return; }
   local role; role="$(json_get "$CONF" role)"
   [[ "$role" == "a" ]] || { err "Run auto-test from the role 'a' (Iran) server."; pause; return; }
@@ -1994,7 +2149,7 @@ autotest() {
 
   local peer host; peer="$(json_get "$CONF" peer)"
   host="$(peer_extract_host "$peer")"
-  printf '\n%sThis tests multiple anti-DPI profiles across BOTH servers (~5-6 minutes).%s\n\n' "$Y" "$N"
+  printf '\n%sThis tests multiple speed & anti-DPI profiles across BOTH servers (~4-5 minutes).%s\n\n' "$Y" "$N"
   local fuser fhost fpass
   fhost="$(ask 'Foreign (role b) SSH host (IPv4 or IPv6)' "$host")" || return
   fhost="$(strip_brackets "$fhost")"
@@ -2002,31 +2157,33 @@ autotest() {
   printf '%sForeign SSH password%s (hidden): ' "$W" "$N"; read -rs fpass; printf '\n'
   [[ -n "$fpass" ]] || { err "No password provided."; pause; return; }
 
-  local pwf; pwf="$(mktemp)"; chmod 600 "$pwf"; printf '%s' "$fpass" > "$pwf"; unset fpass
-  local RSSH="sshpass -f $pwf ssh -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 ${fuser}@${fhost}"
-  if ! $RSSH 'echo ok' >/dev/null 2>&1; then
+  local pwf RESULTFILE
+  pwf="$(mktemp)"; chmod 600 "$pwf"; printf '%s' "$fpass" > "$pwf"; unset fpass
+  RESULTFILE="$(mktemp)"
+  trap 'shred -u "${pwf:-}" 2>/dev/null || rm -f "${pwf:-}"; rm -f "${RESULTFILE:-}"' RETURN INT TERM
+
+  local -a RSSH=(sshpass -f "$pwf" ssh -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 "${fuser}@${fhost}")
+  if ! "${RSSH[@]}" 'echo ok' >/dev/null 2>&1; then
     err "SSH connection to foreign server failed."
-    shred -u "$pwf" 2>/dev/null || rm -f "$pwf"
     pause; return
   fi
   msg "SSH to foreign server OK."
 
   local RCONF="/etc/aestun/config.json"
   cp -a "$CONF" "${CONF}.autotest.bak"
-  $RSSH "cp -a $RCONF ${RCONF}.autotest.bak" >/dev/null 2>&1
+  "${RSSH[@]}" "cp -a $RCONF ${RCONF}.autotest.bak" >/dev/null 2>&1
   local peer_ip; peer_ip="$(json_get "$CONF" peer_ip)"; peer_ip="${peer_ip%/*}"; peer_ip="${peer_ip:-10.8.0.2}"
 
   local variants=(
-    "baseline|{}"
-    "desync+junk+hop|{\"transport\":\"udp\",\"obfs\":\"quic\",\"desync\":{\"enabled\":true,\"repeats\":4},\"junk\":{\"enabled\":true},\"hop\":{\"enabled\":true,\"ports\":[443,8443,2053,2083,2087,2096],\"interval\":30}}"
-    "desync+split+junk|{\"transport\":\"udp\",\"obfs\":\"quic\",\"desync\":{\"enabled\":true,\"repeats\":6},\"split\":{\"enabled\":true},\"junk\":{\"enabled\":true}}"
-    "port-hop|{\"transport\":\"udp\",\"obfs\":\"quic\",\"hop\":{\"enabled\":true,\"ports\":[443,8443,2053,2083,2087,2096],\"interval\":20}}"
-    "tcp+tls|{\"transport\":\"tcp\",\"obfs\":\"quic\",\"junk\":{\"enabled\":true}}"
-    "tcp+tls+rotate|{\"transport\":\"tcp\",\"obfs\":\"quic\",\"junk\":{\"enabled\":true},\"tcp_rotate\":{\"enabled\":true,\"interval_sec\":15}}"
+    "udp-max-speed|{\"transport\":\"udp\",\"obfs\":\"quic\",\"pad_max\":0,\"keepalive\":10}"
+    "udp-balanced|{\"transport\":\"udp\",\"obfs\":\"quic\",\"pad_max\":16,\"keepalive\":10,\"junk\":{\"enabled\":true,\"count\":4}}"
+    "udp-desync+junk|{\"transport\":\"udp\",\"obfs\":\"quic\",\"pad_max\":16,\"desync\":{\"enabled\":true,\"repeats\":3},\"junk\":{\"enabled\":true,\"count\":4}}"
+    "udp-port-hop|{\"transport\":\"udp\",\"obfs\":\"quic\",\"pad_max\":0,\"hop\":{\"enabled\":true,\"ports\":[443,8443,2053,2083,2087,2096],\"interval\":180}}"
+    "tcp-max-speed|{\"transport\":\"tcp\",\"obfs\":\"quic\",\"pad_max\":0,\"keepalive\":10}"
+    "tcp+junk|{\"transport\":\"tcp\",\"obfs\":\"quic\",\"pad_max\":0,\"junk\":{\"enabled\":true,\"count\":4}}"
   )
 
   local best_name="" best_loss=100 best_rate="-" best_score=-1000000 best_over="{}"
-  local RESULTFILE; RESULTFILE="$(mktemp)"
   printf '%-18s %6s %8s %8s  %s\n' "VARIANT" "LOSS%" "PING_ms" "Mbit/s" "NOTE" | tee "$RESULTFILE"
   printf '%s\n' "--------------------------------------------------------------" | tee -a "$RESULTFILE"
 
@@ -2034,13 +2191,11 @@ autotest() {
   for v in "${variants[@]}"; do
     name="${v%%|*}"; over="${v#*|}"
     autotest_merge "${CONF}.autotest.bak" "$over" "$CONF"
-    $RSSH "$(autotest_merge_remote_cmd "${RCONF}.autotest.bak" "$over" "$RCONF")" >/dev/null 2>&1
+    "${RSSH[@]}" "$(autotest_merge_remote_cmd "${RCONF}.autotest.bak" "$over" "$RCONF")" >/dev/null 2>&1
     printf '%s testing %-20s%s ' "$D" "$name" "$N"
-    $RSSH 'systemctl restart aestun' >/dev/null 2>&1
+    "${RSSH[@]}" 'systemctl restart aestun' >/dev/null 2>&1
     systemctl restart aestun >/dev/null 2>&1
-    sleep 1
-    ensure_tun_network
-    fwd_apply >/dev/null 2>&1 || true
+    sleep 2
     local up=0 r1 r2 i
     for i in 1 2 3 4 5 6 7 8; do
       r1="$(json_get "$STATS" rx_packets)"; sleep 2; r2="$(json_get "$STATS" rx_packets)"
@@ -2050,18 +2205,26 @@ autotest() {
     transport="$(json_get "$CONF" transport)"; transport="${transport:-udp}"
     if [[ "$up" == 1 ]]; then
       rate="-"; local r_start="-" r_end="-"
-      if command -v iperf3 >/dev/null 2>&1 && $RSSH "command -v iperf3 >/dev/null 2>&1"; then
-        $RSSH "pkill -x iperf3 2>/dev/null; (iperf3 -s -B $peer_ip -D 2>/dev/null || true)" >/dev/null 2>&1
+      if command -v iperf3 >/dev/null 2>&1 && "${RSSH[@]}" "command -v iperf3 >/dev/null 2>&1"; then
+        "${RSSH[@]}" "pkill -x iperf3 2>/dev/null; (iperf3 -s -B $peer_ip -D 2>/dev/null || true)" >/dev/null 2>&1
         sleep 1
-        local ivals; ivals="$(iperf3 -c "$peer_ip" -b 60M -t 24 -i 12 -O 1 2>/dev/null \
-          | awk '/sec/ && /bits\/sec/ && !/sender|receiver/{for(i=1;i<=NF;i++)if($i ~ /bits\/sec/){v=$(i-1); if($i=="Gbits/sec")v=v*1000; print v}}')"
+        # Uncapped parallel bandwidth test (no -b cap)
+        local ivals; ivals="$(iperf3 -c "$peer_ip" -P 4 -t 16 -i 8 -O 1 2>/dev/null \
+          | awk '/\[SUM\]/ && /bits\/sec/ && !/sender|receiver/{
+              for(i=1;i<=NF;i++) if($i ~ /bits\/sec/){
+                v=$(i-1)+0;
+                if($i=="Gbits/sec") v=v*1000;
+                else if($i=="Kbits/sec") v=v/1000;
+                else if($i=="bits/sec") v=v/1000000;
+                printf "%.2f\n", v
+              }}')"
         r_start="$(printf '%s\n' "$ivals" | head -1)"; r_end="$(printf '%s\n' "$ivals" | tail -1)"
         rate="${r_end:--}"
         if [[ "$r_start" =~ ^[0-9.]+$ && "$r_end" =~ ^[0-9.]+$ ]]; then
-          awk "BEGIN{exit !($r_start>20 && $r_end < $r_start*0.5)}" && throttled=1
+          awk "BEGIN{exit !($r_start>20 && $r_end < $r_start*0.45)}" && throttled=1
         fi
       fi
-      local pout; pout="$(ping -c 40 -i 0.5 -W 2 "$peer_ip" 2>/dev/null || true)"
+      local pout; pout="$(ping -c 30 -i 0.3 -W 2 "$peer_ip" 2>/dev/null || true)"
       loss="$(printf '%s' "$pout" | sed -nE 's/.* ([0-9.]+)% packet loss.*/\1/p' | head -1)"
       pingms="$(printf '%s' "$pout" | sed -nE 's#.*= [0-9.]+/([0-9.]+)/.*#\1#p' | head -1)"
       awk "BEGIN{exit !(${loss:-100} >= 25)}" && throttled=1
@@ -2077,14 +2240,14 @@ autotest() {
     else
       score="$(awk -v r="$rate" -v l="$loss" -v t="$transport" 'BEGIN{
         rr=(r ~ /^[0-9.]+$/)?r:0; ll=(l ~ /^[0-9.]+$/)?l:100;
-        printf "%.2f", rr - ll*5 + (t=="udp"?40:0)}')"
+        printf "%.2f", rr - ll*5 + (t=="udp"?20:0)}')"
     fi
     awk "BEGIN{exit !($score > $best_score)}" && {
       best_score="$score"; best_name="$name"; best_loss="$loss"; best_rate="$rate"; best_over="$over"
     }
   done
 
-  $RSSH 'pkill -x iperf3 2>/dev/null' >/dev/null 2>&1 || true
+  "${RSSH[@]}" 'pkill -x iperf3 2>/dev/null' >/dev/null 2>&1 || true
   echo
   hdr "Auto-Test Results"
   cat "$RESULTFILE"
@@ -2093,32 +2256,24 @@ autotest() {
     msg "Best variant: ${BOLD}${best_name}${N} (loss ${best_loss}%, ~${best_rate} Mbit/s)"
     if ask_yn "Apply '${best_name}' to BOTH servers now" "Y"; then
       autotest_merge "${CONF}.autotest.bak" "$best_over" "$CONF"
-      $RSSH "$(autotest_merge_remote_cmd "${RCONF}.autotest.bak" "$best_over" "$RCONF")" >/dev/null 2>&1
-      chmod 600 "$CONF"; $RSSH "chmod 600 $RCONF" >/dev/null 2>&1
-      $RSSH 'systemctl restart aestun' >/dev/null 2>&1
+      "${RSSH[@]}" "$(autotest_merge_remote_cmd "${RCONF}.autotest.bak" "$best_over" "$RCONF")" >/dev/null 2>&1
+      chmod 600 "$CONF"; "${RSSH[@]}" "chmod 600 $RCONF" >/dev/null 2>&1
+      "${RSSH[@]}" 'systemctl restart aestun' >/dev/null 2>&1
       systemctl restart aestun >/dev/null 2>&1
       sleep 1
-      ensure_tun_network
-      fwd_apply
+      fwd_apply flush-ct
       msg "Applied '${best_name}' on both servers."
     else
-      cp "${CONF}.autotest.bak" "$CONF"; $RSSH "cp ${RCONF}.autotest.bak $RCONF" >/dev/null 2>&1
-      $RSSH 'systemctl restart aestun' >/dev/null 2>&1; systemctl restart aestun >/dev/null 2>&1
-      sleep 1
-      ensure_tun_network
-      fwd_apply
+      cp "${CONF}.autotest.bak" "$CONF"; "${RSSH[@]}" "cp ${RCONF}.autotest.bak $RCONF" >/dev/null 2>&1
+      "${RSSH[@]}" 'systemctl restart aestun' >/dev/null 2>&1; systemctl restart aestun >/dev/null 2>&1
       warn "Reverted to pre-test configuration."
     fi
   else
     err "No variant succeeded; reverting."
-    cp "${CONF}.autotest.bak" "$CONF"; $RSSH "cp ${RCONF}.autotest.bak $RCONF" >/dev/null 2>&1
-    $RSSH 'systemctl restart aestun' >/dev/null 2>&1; systemctl restart aestun >/dev/null 2>&1
-    sleep 1
-    ensure_tun_network
-    fwd_apply
+    cp "${CONF}.autotest.bak" "$CONF"; "${RSSH[@]}" "cp ${RCONF}.autotest.bak $RCONF" >/dev/null 2>&1
+    "${RSSH[@]}" 'systemctl restart aestun' >/dev/null 2>&1; systemctl restart aestun >/dev/null 2>&1
   fi
-  shred -u "$pwf" 2>/dev/null || rm -f "$pwf"
-  rm -f "${CONF}.try" "${CONF}.best" "$RESULTFILE"
+  rm -f "${CONF}.try" "${CONF}.best"
   pause
 }
 
@@ -2167,7 +2322,7 @@ PY
 #  Clean Vertical Main Menu (Numbered 1 to 15 + 0)
 # =============================================================================
 status_panel() {
-  local st role peer wd lip pip trn
+  local st role peer wd lip pip trn mtu
   st="$(svc_active aestun)"
   wd="$(svc_active aestun-watchdog.timer)"
   local st_c="$R"; [[ "$st" == active ]] && st_c="$G"
@@ -2178,9 +2333,10 @@ status_panel() {
     lip="$(json_get "$CONF" local_ip)"
     pip="$(json_get "$CONF" peer_ip)"
     trn="$(json_get "$CONF" transport)"
+    mtu="$(json_get "$CONF" mtu)"
   fi
   printf '  Service  : %s%-10s%s  Watchdog : %s%s%s\n' "$st_c" "$st" "$N" "$wd_c" "$wd" "$N"
-  printf '  Role     : %-10s  Arch     : %s\n' "${role:-unconfigured}" "$(arch_tag)"
+  printf '  Role     : %-10s  Arch     : %s (MTU %s)\n' "${role:-unconfigured}" "$(arch_tag)" "${mtu:--}"
   printf '  Local IP : %-10s  Peer IP  : %s\n' "${lip:--}" "${pip:--}"
   printf '  Remote   : %s (%s)\n' "${peer:--}" "${trn:-udp}"
 }
@@ -2202,11 +2358,11 @@ ${C}----------------------------------------------------${N}
   ${C} 6${N}) Show Configuration
   ${C} 7${N}) Edit Configuration
   ${C} 8${N}) Shared Key Management
-  ${C} 9${N}) Network Optimization (BBR / Sysctl)
+  ${C} 9${N}) Network Optimization & Bandwidth Uncap
   ${C}10${N}) DPI & Probe Log
-  ${C}11${N}) Anti-DPI Hardening (Desync / Junk / Hop / Split)
+  ${C}11${N}) Speed & Anti-DPI Profiles (Desync / Junk / Hop)
   ${C}12${N}) Auto-Test Methods & Profiles
-  ${C}13${N}) Port Forwarding (DNAT / MASQUERADE)
+  ${C}13${N}) Port Forwarding (DNAT / SNAT)
   ${C}14${N}) Zapret Module (NFQUEUE Bypass)
   ${C}15${N}) Uninstall Tunnel
   ${C} 0${N}) Exit
@@ -2258,6 +2414,12 @@ PY
 
 zap_rule() {
   local peer host base_port ports qnum=200 ipt="iptables"
+  case "${1:-}" in
+    del)
+      ipt_flush_comment "aestun-zap"
+      return 0 ;;
+  esac
+
   peer="$(json_get "$CONF" peer)"
   host="$(peer_extract_host "$peer")"
   base_port="$(peer_extract_port "$peer")"
@@ -2269,42 +2431,31 @@ zap_rule() {
     ipt="ip6tables"
   fi
 
-  local dport_match=(--dport "$ports")
+  local -a dport_match=(--dport "$ports")
   [[ "$ports" == *,* ]] && dport_match=(-m multiport --dports "$ports")
 
-  local target=(-j NFQUEUE --queue-num "$qnum" --queue-bypass)
-  _zap_match() {
-    printf '%s ' -d "$host" -p "$1" "${dport_match[@]}" \
-      -m connbytes --connbytes-dir both --connbytes-mode packets --connbytes 1:8
-  }
-
+  local -a target=(-m comment --comment aestun-zap -j NFQUEUE --queue-num "$qnum" --queue-bypass)
   local pr
   case "${1:-}" in
     add)
+      ipt_flush_comment "aestun-zap"
       for pr in tcp udp; do
-        # shellcheck disable=SC2046
-        "$ipt" -t mangle -C OUTPUT $(_zap_match "$pr") "${target[@]}" 2>/dev/null \
-          || "$ipt" -t mangle -A OUTPUT $(_zap_match "$pr") "${target[@]}"
-      done ;;
-    del)
-      for pr in tcp udp; do
-        # shellcheck disable=SC2046
-        iptables -t mangle -D OUTPUT $(_zap_match "$pr") "${target[@]}" 2>/dev/null || true
-        # shellcheck disable=SC2046
-        command -v ip6tables >/dev/null 2>&1 && ip6tables -t mangle -D OUTPUT $(_zap_match "$pr") "${target[@]}" 2>/dev/null || true
+        "$ipt" -t mangle -A OUTPUT -d "$host" -p "$pr" "${dport_match[@]}" \
+          -m connbytes --connbytes-dir both --connbytes-mode packets --connbytes 1:8 \
+          "${target[@]}" 2>/dev/null || true
       done ;;
     rearm)
       command -v conntrack >/dev/null 2>&1 || return 0
-      local i
+      local i p fam=()
+      is_ipv6 "$host" && fam=(-f ipv6)
       for i in $(seq 1 50); do
         awk -v q="$qnum" '$1==q {f=1} END{exit !f}' /proc/net/netfilter/nfnetlink_queue 2>/dev/null && break
         sleep 0.1
       done
-      local p
       for p in ${ports//,/ }; do
         for pr in tcp udp; do
-          conntrack -D -p "$pr" -s "$host" --dport "$p" >/dev/null 2>&1 || true
-          conntrack -D -p "$pr" -d "$host" --dport "$p" >/dev/null 2>&1 || true
+          conntrack -D "${fam[@]}" -p "$pr" -s "$host" --dport "$p" >/dev/null 2>&1 || true
+          conntrack -D "${fam[@]}" -p "$pr" -d "$host" --dport "$p" >/dev/null 2>&1 || true
         done
       done
       return 0 ;;
@@ -2313,7 +2464,7 @@ zap_rule() {
 }
 
 # =============================================================================
-#  Watchdog — self-heals a silently-wedged tunnel
+#  Watchdog — self-heals a silently-wedged tunnel without false restarts
 # =============================================================================
 write_watchdog_units() {
   cat > "$WATCHDOG_SERVICE" <<EOF
@@ -2324,7 +2475,6 @@ After=aestun.service
 [Service]
 Type=oneshot
 ExecStart=${MGR_DST} watchdog-check
-
 EOF
 
   cat > "$WATCHDOG_TIMER" <<EOF
@@ -2345,21 +2495,19 @@ EOF
 
 watchdog_check() {
   [[ -f "$CONF" ]] || return 0
+  mkdir -p "$(dirname "$WATCHDOG_STATE")"
+
   if [[ "$(svc_active aestun)" != "active" ]]; then
     systemctl restart aestun >/dev/null 2>&1 || true
-    sleep 1
-    ensure_tun_network
-    fwd_apply >/dev/null 2>&1 || true
     return 0
   fi
 
-  ensure_tun_network
+  ensure_tun_network nowait
 
   local _cs_now _cs_last=0
   _cs_now="$(date +%s)"
   [[ -f "$CLOCK_SYNC_STATE" ]] && _cs_last="$(cat "$CLOCK_SYNC_STATE" 2>/dev/null || echo 0)"
   if (( _cs_now - _cs_last >= CLOCK_SYNC_INTERVAL )); then
-    mkdir -p "$(dirname "$CLOCK_SYNC_STATE")"
     echo "$_cs_now" > "$CLOCK_SYNC_STATE"
     sync_clock_http
   fi
@@ -2368,11 +2516,12 @@ watchdog_check() {
   peer_ip="$(json_get "$CONF" peer_ip)"
   pip_ip="${peer_ip%/*}"
   if [[ -n "$pip_ip" ]] && ping -c 2 -W 2 "$pip_ip" >/dev/null 2>&1; then
+    echo 0 > "$WATCHDOG_FAILS"
     return 0
   fi
 
-  local ka lastrx real_now age thresh
-  ka="$(json_get "$CONF" keepalive)"; ka="${ka:-25}"
+  local ka lastrx real_now age thresh fails=0
+  ka="$(json_get "$CONF" keepalive)"; ka="${ka:-10}"
   lastrx="$(json_get "$STATS" last_rx_unix)"
   real_now="$(date +%s)"
   : "${lastrx:=0}"
@@ -2382,21 +2531,24 @@ watchdog_check() {
   else
     age=999
   fi
-  thresh=$(( ka * 2 )); (( thresh < 60 )) && thresh=60
-  (( age < thresh )) && return 0
+  thresh=$(( ka * 3 )); (( thresh < 45 )) && thresh=45
+  (( age < thresh )) && { echo 0 > "$WATCHDOG_FAILS"; return 0; }
 
-  mkdir -p "$(dirname "$WATCHDOG_STATE")"
+  # Require 2 consecutive failed intervals before restarting (prevents micro-jitter drops)
+  [[ -f "$WATCHDOG_FAILS" ]] && fails="$(cat "$WATCHDOG_FAILS" 2>/dev/null || echo 0)"
+  fails=$(( fails + 1 ))
+  echo "$fails" > "$WATCHDOG_FAILS"
+  (( fails < 2 )) && return 0
+
   local last_restart=0
   [[ -f "$WATCHDOG_STATE" ]] && last_restart="$(cat "$WATCHDOG_STATE" 2>/dev/null || echo 0)"
   (( real_now - last_restart < 90 )) && return 0
 
-  logger -t aestun-watchdog "no reply from ${pip_ip:-peer} for ${age}s — syncing clock, refreshing rules, restarting aestun" 2>/dev/null || true
+  logger -t aestun-watchdog "no reply from ${pip_ip:-peer} for ${age}s (${fails} checks) — syncing clock and restarting aestun" 2>/dev/null || true
   echo "$real_now" > "$WATCHDOG_STATE"
+  echo 0 > "$WATCHDOG_FAILS"
   sync_clock_http
   systemctl restart aestun >/dev/null 2>&1 || true
-  sleep 1
-  ensure_tun_network
-  fwd_apply >/dev/null 2>&1 || true
 }
 
 # =============================================================================
@@ -2436,14 +2588,14 @@ do_build() {
 }
 
 # =============================================================================
-#  upgrade
+#  upgrade (applies bug fixes & high-speed uncapped tuning to existing installs)
 # =============================================================================
 do_upgrade() {
   need_root
   [[ -f "$CONF" ]] || { err "Nothing to upgrade: $CONF does not exist. Run 'install' first."; exit 1; }
-  hdr "aestun Upgrade"
+  hdr "aestun Upgrade & Speed Optimization"
 
-  local stamp bak
+  local stamp bak sock_buf
   stamp="$(date +%Y%m%d-%H%M%S)"
   bak="/root/aestun-upgrade-${stamp}"
   mkdir -p "$bak"
@@ -2459,13 +2611,13 @@ do_upgrade() {
 
   write_service
   systemctl daemon-reload
-  ensure_loose_rp_filter "$(json_get "$CONF" tun_name)"
-  apply_network_opt "bbr" "16777216" "1"
+  apply_network_opt "bbr" "$(recommended_sysctl_buf)" "1"
   write_watchdog_units
 
-  python3 - "$CONF" "$DPI_LOG" "$DEFAULT_PSK" <<'PY'
+  sock_buf="$(recommended_sock_buf)"
+  python3 - "$CONF" "$DPI_LOG" "$DEFAULT_PSK" "$DEFAULT_PORT" "$sock_buf" <<'PY'
 import json,sys
-path,logpath,def_psk=sys.argv[1],sys.argv[2],sys.argv[3]
+path,logpath,def_psk,def_port,sock_buf=sys.argv[1],sys.argv[2],sys.argv[3],sys.argv[4],int(sys.argv[5])
 with open(path) as fp:
     c=json.load(fp)
 c["cipher"]="aes-gcm"
@@ -2475,31 +2627,40 @@ if "local_ip" in c and "/" in str(c["local_ip"]):
     c["local_ip"]=str(c["local_ip"]).split("/")[0]
 if "peer_ip" in c and "/" in str(c["peer_ip"]):
     c["peer_ip"]=str(c["peer_ip"]).split("/")[0]
-l=c.get("listen",":2087")
-port=l.split(":")[-1] if ":" in l else "2087"
+l=c.get("listen",":"+def_port)
+port=l.split(":")[-1] if ":" in l else def_port
 c["listen"]=":"+port
+
+# High-speed & stability tuning
+peer=str(c.get("peer",""))
+is_v6 = peer.startswith("[") or peer.count(":") > 1
+c["mtu"] = 1280 if is_v6 else 1360
+c["txqueuelen"] = 10000
+c["rcvbuf"] = sock_buf
+c["sndbuf"] = sock_buf
+c["pad_max"] = 0
+c["keepalive"] = 10
+
 d=c.setdefault("dpi_log",{})
-d.setdefault("enabled",True)
-d.setdefault("path",logpath)
-d.setdefault("probe",True)
-trn=c.get("transport","udp")
-if trn == "tcp":
-    c.setdefault("junk",{}).setdefault("enabled",True)
-    c.setdefault("desync",{})["enabled"]=False
-    c.setdefault("hop",{})["enabled"]=False
-else:
-    for blk in ("desync","junk","hop"):
-        c.setdefault(blk,{}).setdefault("enabled",True)
+d["path"]=logpath
+d["enabled"]=False
+d["probe"]=False
+
+c.setdefault("desync",{})["enabled"]=False
+c.setdefault("junk",{})["enabled"]=False
+c.setdefault("hop",{})["enabled"]=False
+c.setdefault("hop",{})["interval"]=180
+c.setdefault("split",{})["enabled"]=False
+
 with open(path,"w") as fp:
     json.dump(c,fp,indent=2)
 PY
   chmod 600 "$CONF"
-  msg "Config updated with normalized IPs, dual-stack listen, and protocol defaults."
+  msg "Config upgraded for max speed & stability (pad_max=0, keepalive=10s, buf=$(human "$sock_buf"), txq=10000)."
 
   systemctl restart aestun && msg "aestun restarted." || err "restart failed — see: journalctl -u aestun -n 50"
   sleep 1
-  ensure_tun_network
-  fwd_apply
+  fwd_apply flush-ct
 }
 
 # =============================================================================
@@ -2538,11 +2699,11 @@ aestun.sh — installer + manager + monitor + zapret + build + port-forward.
 
   sudo ./aestun.sh                     open management menu
   sudo ./aestun.sh install             interactive installer
-  sudo ./aestun.sh upgrade             upgrade binary and unit files
+  sudo ./aestun.sh upgrade             upgrade binary, speed tuning and unit files
   ./aestun.sh build [arch] [obfuscate] cross-compile binary
   ./aestun.sh dpi-report               summarise the DPI/probe log
   ./aestun.sh zap-rule {add|del|rearm} NFQUEUE helper
-  ./aestun.sh fwd-rule {add|del}       DNAT/FORWARD helper
+  ./aestun.sh fwd-rule {pre|add|del}   DNAT/SNAT/MSS helper
   ./aestun.sh fetch-core               download upstream core and binaries
 USAGE
     exit 0 ;;
