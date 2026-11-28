@@ -514,7 +514,7 @@ write_config() {
   "sndbuf": ${CFG_BUF:-$def_buf},
   "pad_max": ${CFG_PAD:-0},
   "rekey_interval": ${CFG_REKEY:-3600},
-  "keepalive": ${CFG_KA:-10},
+  "keepalive": ${CFG_KA:-6},
   "manage_ip": true,
   "stats_path": "${STATS}",
   "dpi_log": {
@@ -676,7 +676,6 @@ net.ipv6.conf.default.disable_ipv6 = 0
 net.ipv6.bindv6only = 0
 net.ipv4.conf.all.rp_filter = 0
 net.ipv4.conf.default.rp_filter = 0
-net.ipv4.conf.${tun}.rp_filter = 0
 net.ipv4.icmp_echo_ignore_all = 0
 
 # Conntrack high-capacity & fast UDP/TCP stability
@@ -687,6 +686,10 @@ net.netfilter.nf_conntrack_udp_timeout = 60
 net.netfilter.nf_conntrack_udp_timeout_stream = 180
 EOF
 
+  # Note: ${tun}'s own rp_filter is deliberately NOT in the static file above —
+  # tun0 doesn't exist yet on a fresh install, which used to make sysctl -p fail
+  # on that one line every time. It's applied live below and again by
+  # ensure_tun_network()/the watchdog once the interface actually exists.
   sysctl -p "$SYSCTL_FILE" >/dev/null 2>&1 || sysctl --system >/dev/null 2>&1 || true
 
   local f
@@ -836,12 +839,17 @@ PY
 }
 
 ipt_flush_comment() {
-  local tag="$1" ipt table chain rest
+  local tag="$1" ipt table chain rest chains
   local -a rule_args
   for ipt in iptables ip6tables; do
     command -v "$ipt" >/dev/null 2>&1 || continue
     for table in nat filter mangle; do
-      for chain in PREROUTING POSTROUTING INPUT OUTPUT FORWARD; do
+      case "$table" in
+        filter) chains="INPUT OUTPUT FORWARD" ;;
+        nat)    chains="PREROUTING INPUT OUTPUT POSTROUTING" ;;
+        mangle) chains="PREROUTING INPUT FORWARD OUTPUT POSTROUTING" ;;
+      esac
+      for chain in $chains; do
         while IFS= read -r rest; do
           [[ -n "$rest" ]] || continue
           rest="${rest//\"/}"
@@ -1299,7 +1307,7 @@ interactive_setup() {
   CFG_TXQ=10000
   CFG_PAD=0
   CFG_REKEY=3600
-  CFG_KA=10
+  CFG_KA=6
   CFG_BUF="$(recommended_sock_buf)"
 
   CFG_DPI=false
@@ -2001,7 +2009,7 @@ def st(k):
     v=c.get(k,{})
     return "on" if isinstance(v,dict) and v.get("enabled") else "off"
 print("pad=%s ka=%ss desync=%s junk=%s hop=%s split=%s"%(
-    c.get("pad_max",0), c.get("keepalive",10),
+    c.get("pad_max",0), c.get("keepalive",6),
     st("desync"), st("junk"), st("hop"), st("split")))
 PY
 }
@@ -2018,7 +2026,7 @@ with open(p) as fp:
 c["rcvbuf"]=buf
 c["sndbuf"]=buf
 c["txqueuelen"]=10000
-c["keepalive"]=10
+c["keepalive"]=6
 if mode=="speed":
     c["pad_max"]=0
     c.setdefault("desync",{})["enabled"]=False
@@ -2483,7 +2491,7 @@ Description=Run the aestun watchdog periodically
 
 [Timer]
 OnBootSec=60s
-OnUnitActiveSec=30s
+OnUnitActiveSec=15s
 AccuracySec=5s
 
 [Install]
@@ -2521,7 +2529,7 @@ watchdog_check() {
   fi
 
   local ka lastrx real_now age thresh fails=0
-  ka="$(json_get "$CONF" keepalive)"; ka="${ka:-10}"
+  ka="$(json_get "$CONF" keepalive)"; ka="${ka:-6}"
   lastrx="$(json_get "$STATS" last_rx_unix)"
   real_now="$(date +%s)"
   : "${lastrx:=0}"
@@ -2531,7 +2539,7 @@ watchdog_check() {
   else
     age=999
   fi
-  thresh=$(( ka * 3 )); (( thresh < 45 )) && thresh=45
+  thresh=$(( ka * 3 )); (( thresh < 24 )) && thresh=24
   (( age < thresh )) && { echo 0 > "$WATCHDOG_FAILS"; return 0; }
 
   # Require 2 consecutive failed intervals before restarting (prevents micro-jitter drops)
@@ -2542,7 +2550,7 @@ watchdog_check() {
 
   local last_restart=0
   [[ -f "$WATCHDOG_STATE" ]] && last_restart="$(cat "$WATCHDOG_STATE" 2>/dev/null || echo 0)"
-  (( real_now - last_restart < 90 )) && return 0
+  (( real_now - last_restart < 45 )) && return 0
 
   logger -t aestun-watchdog "no reply from ${pip_ip:-peer} for ${age}s (${fails} checks) — syncing clock and restarting aestun" 2>/dev/null || true
   echo "$real_now" > "$WATCHDOG_STATE"
@@ -2639,7 +2647,7 @@ c["txqueuelen"] = 10000
 c["rcvbuf"] = sock_buf
 c["sndbuf"] = sock_buf
 c["pad_max"] = 0
-c["keepalive"] = 10
+c["keepalive"] = 6
 
 d=c.setdefault("dpi_log",{})
 d["path"]=logpath
@@ -2656,7 +2664,7 @@ with open(path,"w") as fp:
     json.dump(c,fp,indent=2)
 PY
   chmod 600 "$CONF"
-  msg "Config upgraded for max speed & stability (pad_max=0, keepalive=10s, buf=$(human "$sock_buf"), txq=10000)."
+  msg "Config upgraded for max speed & stability (pad_max=0, keepalive=6s, buf=$(human "$sock_buf"), txq=10000)."
 
   systemctl restart aestun && msg "aestun restarted." || err "restart failed — see: journalctl -u aestun -n 50"
   sleep 1
